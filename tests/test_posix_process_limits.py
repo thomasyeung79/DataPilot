@@ -112,8 +112,10 @@ class ProcessLimitIntegrationTests(unittest.TestCase):
         self.assertEqual({p.pid for p in mp.active_children()}, before)
 
     def test_limit_initialization_failure_rejects_execution(self):
+        # 非法上限下 Windows 由子进程自检失败关闭，POSIX 由父进程监控先行
+        # 拒绝；两条路径都不得执行查询。
         before = {p.pid for p in mp.active_children()}
-        with self.assertRaisesRegex(SQLAnalysisError, "拒绝执行"):
+        with self.assertRaisesRegex(SQLAnalysisError, "拒绝执行|内存超过限制|初始化失败"):
             run_query(self.frame, "SELECT COUNT(*) FROM uploaded_data",
                       replace(QueryLimits(), process_memory_mb=0))
         self.assertEqual({p.pid for p in mp.active_children()}, before)
