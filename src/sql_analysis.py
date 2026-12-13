@@ -2,9 +2,25 @@
 
 from dataclasses import dataclass
 import multiprocessing as mp
+import os
 import time
 
 import pandas as pd
+
+# 父进程轮询间隔：等待结果的同时按 VmRSS 监控子进程内存。
+_POLL_INTERVAL = 0.05
+
+
+def _rss_bytes(pid):
+    """读取子进程常驻内存字节数；不可读时返回 None，由调用方继续轮询。"""
+    try:
+        with open(f"/proc/{pid}/status", "r", encoding="ascii") as handle:
+            for line in handle:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        return None
+    return None
 
 
 AST_REASON_CODES = frozenset({"UNSUPPORTED_NODE", "STATEMENT_TYPE", "TABLE_SOURCE",
@@ -209,9 +225,17 @@ def run_query(frame: pd.DataFrame, sql: str, limits: QueryLimits | None = None) 
     try:
         process.start()
         sender.close()
-        remaining = max(0, limits.timeout_seconds - (time.monotonic() - started))
-        if not receiver.poll(remaining):
-            raise SQLAnalysisError("查询超时，已终止查询进程；请简化查询或减少数据。")
+        deadline = started + limits.timeout_seconds
+        memory_ceiling = limits.process_memory_mb * 1024 * 1024
+        while not receiver.poll(min(_POLL_INTERVAL, max(0.0, deadline - time.monotonic()))):
+            # Windows 由 Job Object 内核强制限制；POSIX 由父进程按物理内存回收，
+            # 超时与超内存的进程都由 finally 中的 terminate/kill 统一回收。
+            if os.name != "nt" and process.pid is not None:
+                rss = _rss_bytes(process.pid)
+                if rss is not None and rss > memory_ceiling:
+                    raise SQLAnalysisError("查询进程内存超过限制，已终止；请简化查询。")
+            if time.monotonic() >= deadline:
+                raise SQLAnalysisError("查询超时，已终止查询进程；请简化查询或减少数据。")
         try:
             success, payload = receiver.recv()
         except (EOFError, OSError) as exc:

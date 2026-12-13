@@ -8,12 +8,13 @@ from src.profiling import summarize_fields
 from src.sql_analysis import SQLAnalysisError, example_queries, run_query
 from src.ai_ui import render_ai_analysis
 from src.agent_ui import invalidate_agent_dataset, render_agent_analysis
+from src.semantic_ui import render_semantic_workbench
 
 
 def main() -> None:
     st.set_page_config(page_title="DataPilot · 数据预览", page_icon="📊", layout="wide")
     st.title("📊 DataPilot")
-    st.caption("DataPilot V4.1 · 本地分析、可选云端 AI 与受控多步骤 Agent")
+    st.caption("DataPilot V5 Alpha · 本地分析、可选云端 AI、受控多步骤 Agent 与业务口径工作台")
     st.info("文件读取和 SQL 计算均在本机进行，不保存上传文件。AI 功能可选，只有主动确认后才向配置的模型服务发送明确列出的内容。")
     uploaded = st.file_uploader("上传 CSV 或 XLSX 文件（最大 20 MB）", type=["csv", "xlsx"])
     if uploaded is None:
@@ -62,7 +63,10 @@ def main() -> None:
     invalidate_agent_dataset(agent_dataset_key)
     render_sql_analysis(frame, dataset_key)
     render_ai_analysis(frame, dataset_key)
-    render_agent_analysis(frame, agent_dataset_key)
+    # 显式把已载入的语义定义交给 Agent；Agent 服务层不读取 Streamlit 全局状态。
+    render_agent_analysis(frame, agent_dataset_key,
+                          semantic_config=st.session_state.get("semantic_v5_active_" + dataset_key))
+    render_semantic_workbench(frame, dataset_key)
 
 
 def render_sql_analysis(frame, dataset_key: str) -> None:

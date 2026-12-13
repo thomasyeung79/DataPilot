@@ -162,6 +162,16 @@ class SQLExecutionTests(unittest.TestCase):
 
 class DuckDBSecurityTests(unittest.TestCase):
     def test_os_process_memory_limit(self):
+        if os.name != "nt":
+            # POSIX 由父进程按 VmRSS 监控回收（见 test_posix_process_limits.py），
+            # 不得再设置会误杀正常查询的虚拟地址空间上限。
+            import resource
+            from src.process_limits import limit_process_memory
+
+            before = resource.getrlimit(resource.RLIMIT_AS)
+            self.assertIsNone(limit_process_memory(1024))
+            self.assertEqual(resource.getrlimit(resource.RLIMIT_AS), before)
+            return
         context = mp.get_context("spawn")
         receiver, sender = context.Pipe(duplex=False)
         process = context.Process(target=_memory_probe, args=(sender,))

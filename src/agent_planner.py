@@ -3,7 +3,8 @@
 from dataclasses import dataclass
 import re
 
-from src.ai_analysis import AIAnalysisError, build_generation_payload, encode_json, parse_object
+from src.ai_analysis import (AIAnalysisError, SEMANTIC_PROMPT_SUFFIX,
+                             build_generation_payload, encode_json, parse_object)
 
 
 @dataclass(frozen=True)
@@ -51,11 +52,13 @@ def requested_step_count(goal: str) -> int | None:
     return next(iter(counts), None)
 
 
-def planning_messages(frame, goal: str) -> list[dict[str, str]]:
-    """返回可在调用前原样预览的请求；不包含行数、缺失统计或样本。"""
-    payload = build_generation_payload(frame, goal)
+def planning_messages(frame, goal: str, *, semantic_metadata=None) -> list[dict[str, str]]:
+    """返回可在调用前原样预览的请求；不包含行数、缺失统计、样本或数据行。"""
+    payload = build_generation_payload(frame, goal, semantic_metadata=semantic_metadata)
     count = requested_step_count(goal)
     prompt = PLANNING_PROMPT + (f"\n本次用户明确要求恰好 {count} 个 SQL 步骤。" if count else "")
+    if semantic_metadata is not None:
+        prompt += SEMANTIC_PROMPT_SUFFIX
     return [{"role": "system", "content": prompt},
             {"role": "user", "content": encode_json(payload)}]
 

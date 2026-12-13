@@ -2,16 +2,42 @@
 
 import os
 
+_PROC_SELF_STATUS = "/proc/self/status"
+
+
+def _is_windows():
+    return os.name == "nt"
+
+
+def _posix_memory_guard():
+    """POSIX 由父进程按 VmRSS 监控并强制回收，此处只做可监控性自检。
+
+    不使用 RLIMIT_AS（虚拟地址空间）：Linux 上模块加载、线程栈与 DuckDB 的
+    地址预留会让 VMS 远大于真实内存用量，绝对或相对上限都会误杀正常查询。
+    自检失败即失败关闭，不降级为无监控运行。
+    """
+    try:
+        with open(_PROC_SELF_STATUS, "r", encoding="ascii") as handle:
+            readable = any(line.startswith("VmRSS:") for line in handle)
+    except OSError as exc:
+        raise OSError("无法建立 POSIX 内存监控基线，拒绝执行查询。") from exc
+    if not readable:
+        raise OSError("无法读取进程内存状态，拒绝执行查询。")
+    return None
+
 
 def limit_process_memory(megabytes: int):
-    """Windows 限制进程提交内存；POSIX 限制虚拟地址空间。返回需保留的句柄。"""
+    """Windows 限制进程提交内存；POSIX 校验可监控性后交给父进程按 RSS 回收。
+
+    返回需要保留到进程结束的句柄（POSIX 无句柄）。参数非法或自检失败一律
+    抛异常，由 sql_analysis._worker 转成拒绝执行，绝不降级为无限制运行。
+    """
+    if not isinstance(megabytes, int) or isinstance(megabytes, bool) or megabytes <= 0:
+        raise OSError("查询内存限制参数无效，拒绝执行查询。")
+    if not _is_windows():
+        return _posix_memory_guard()
+
     byte_limit = megabytes * 1024 * 1024
-    if os.name != "nt":
-        import resource
-
-        resource.setrlimit(resource.RLIMIT_AS, (byte_limit, byte_limit))
-        return None
-
     import ctypes
     from ctypes import wintypes
 
