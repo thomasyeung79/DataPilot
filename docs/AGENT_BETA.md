@@ -162,9 +162,9 @@ Ctrl+C 停止。夹具显示的 Token 为模拟值，不能作为真实用量。
 
 截图只含虚构数据和 Mock 用量：
 
-![SQL 已校验但未获执行授权](assets/agent-beta-sql.png)
+![SQL 已校验但未获执行授权](assets/agent-beta-sql.jpg)
 
-![任务取消状态](assets/agent-beta-cancelled.png)
+![任务取消状态](assets/agent-beta-cancelled.jpg)
 
 ## 等待用户确认后的真实验收步骤
 

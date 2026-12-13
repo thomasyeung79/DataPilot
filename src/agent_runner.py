@@ -19,7 +19,7 @@ from src.ai_analysis import (AIAnalysisError, GENERATION_PROMPT, build_generatio
                              validate_proposal_sql)
 from src.agent_planner import parse_plan, planning_messages
 from src.agent_report import grounded_report, local_facts, report_packet
-from src import agent_tools
+from src import agent_semantic, agent_tools, analysis_contract
 from src.llm_provider import BudgetedProvider, CallMetrics, LLMError, RequestBudget, _http_error
 from src.sql_analysis import SQLAnalysisError, safe_ast_metadata
 
@@ -131,14 +131,33 @@ class AgentSnapshot:
     session_limit: int
     audit: tuple[AuditEvent, ...]
     failure_detail: FailureDetail | None = None
+    semantic_binding: str | None = None
+    semantic_choices: dict | None = None
+    contract_id: str | None = None
+    contract_summary: tuple[str, ...] = ()
+    contract_check: tuple[str, ...] = ()
 
 
 class AgentRunner:
     MAX_CALLS = 6
 
-    def __init__(self, frame, dataset_id: str, goal: str, provider, session_budget: RequestBudget):
+    def __init__(self, frame, dataset_id: str, goal: str, provider, session_budget: RequestBudget,
+                 *, semantic=None, contract=None):
         if not isinstance(dataset_id, str) or not dataset_id:
             raise AgentError("必须提供当前数据集标识。")
+        if semantic is not None and not isinstance(semantic, agent_semantic.AgentSemanticContext):
+            raise AgentError("语义上下文必须由调用方显式构建，不能传入未经校验的对象。",
+                             category="SEMANTIC_CONTEXT_INVALID")
+        if semantic is not None and semantic.dataset_id != dataset_id:
+            raise AgentError("语义上下文与当前数据集不一致。", category="SEMANTIC_CONTEXT_INVALID")
+        if contract is not None and not isinstance(contract, analysis_contract.AnalysisContract):
+            raise AgentError("分析契约必须由调用方显式构建，不能传入未经校验的对象。",
+                             category="CONTRACT_CONTEXT_INVALID")
+        if contract is not None and contract.dataset_id != dataset_id:
+            raise AgentError("分析契约与当前数据集不一致。", category="CONTRACT_CONTEXT_INVALID")
+        if contract is not None and semantic is not None and contract.semantic_binding != semantic.binding:
+            raise AgentError("分析契约与已确认的业务口径不一致，请重新确认。",
+                             category="CONTRACT_CONTEXT_INVALID")
         if not isinstance(goal, str) or not 1 <= len(goal.strip()) <= 1200:
             raise AgentError("分析目标须为一至1200字符。")
         if isinstance(provider, BudgetedProvider):
@@ -146,6 +165,9 @@ class AgentRunner:
         self._frame = frame.copy(deep=True)
         self._dataset_id = dataset_id
         self._goal = goal.strip()
+        self._semantic = semantic
+        self._contract = contract
+        self._contract_check = None
         self._provider, self._budget = provider, session_budget
         self._id = uuid.uuid4().hex
         self._state = AgentState.CREATED
@@ -195,7 +217,12 @@ class AgentRunner:
                 self._proposal, self._proposal_id, tuple(self._results), tuple(self._sql_history),
                 local_facts(tuple(self._results)), self._report, self._failure,
                 tuple(self._calls), self._budget.used, self._budget.limit, tuple(self._audit),
-                self._failure_detail))
+                self._failure_detail,
+                semantic_binding=self._semantic.binding if self._semantic else None,
+                semantic_choices=dict(self._semantic.choices) if self._semantic else None,
+                contract_id=self._contract.contract_id if self._contract else None,
+                contract_summary=self._contract.describe() if self._contract else (),
+                contract_check=self._contract_check.describe() if self._contract_check else ()))
 
     def _check(self, condition, message="当前状态不允许此操作。"):
         if not condition:
@@ -257,6 +284,8 @@ class AgentRunner:
                 message = (("本地 SQL 查询超时，任务已停止。" if "超时" in str(exc)
                             else "本地 SQL 查询失败或资源受限，任务已停止。")
                            if isinstance(exc, SQLAnalysisError)
+                           else "候选 SQL 未通过已确认的分析契约校验，未进入执行审批，任务已停止。"
+                           if isinstance(exc, analysis_contract.ContractError)
                            else "模型或分析输出未通过校验，任务已停止。"
                            if isinstance(exc, AIAnalysisError)
                            else _safe_model_error(exc)
@@ -282,6 +311,11 @@ class AgentRunner:
             "SQL_GENERATION_FORMAT": "SQL生成格式校验", "SQL_AST_REJECTED": "SQL安全校验",
             "SQL_PARSE_ERROR": "SQL安全校验", "SQL_TABLE_ERROR": "SQL表名校验",
             "SQL_FIELD_ERROR": "SQL字段校验", "SQL_CLARIFICATION_REQUIRED": "SQL生成澄清",
+            "SQL_SEMANTIC_FIELD": "口径字段校验", "SQL_SEMANTIC_MISMATCH": "口径聚合校验",
+            "CONTRACT_TABLE": "分析契约表校验", "CONTRACT_AGGREGATION": "分析契约指标校验",
+            "CONTRACT_GROUP_BY": "分析契约分组校验", "CONTRACT_FILTER": "分析契约过滤校验",
+            "CONTRACT_FIELD": "分析契约字段校验", "CONTRACT_NULL_RULE": "分析契约零值规则校验",
+            "CONTRACT_UNSUPPORTED": "分析契约能力校验",
         }
         code = getattr(error, "category", None)
         if isinstance(code, str) and code in known:
@@ -335,25 +369,45 @@ class AgentRunner:
             self._calls.append(ModelCall(time.monotonic() - started, usage, success))
             self._event("model_call")
 
+    def semantic_context(self):
+        return self._semantic
+
+    def semantic_ambiguities(self):
+        """当前步骤中仍未确认的歧义；页面据此要求选择，不会触发模型请求。"""
+        with self._lock:
+            if self._semantic is None:
+                return ()
+            return agent_semantic.task_ambiguities(self._semantic, self._steps)
+
     def preview_plan(self, dataset_id):
         with self._lock:
             self._dataset(dataset_id)
             self._active()
-            return planning_messages(self._frame, self._goal)
+            metadata = self._semantic.metadata() if self._semantic else None
+            return planning_messages(self._frame, self._goal, semantic_metadata=metadata)
 
     def plan(self, *, dataset_id, command_id, confirmed=False):
         def action():
             self._check(confirmed is True, "规划前必须确认外部发送。")
             self._check(self._state == AgentState.CREATED)
+            if self._semantic is not None:
+                # 目标层歧义在建立绑定时已阻断；此处再次检查，防止绕过页面构造 runner。
+                self._check(not agent_semantic.step_ambiguities(self._semantic, self._goal),
+                            "分析目标仍有未确认的业务口径，不能请求模型规划。")
             self._steps = list(parse_plan(self._complete_json(self.preview_plan(dataset_id)), self._goal))
             self._transition(AgentState.PLANNED)
             self._approval = "plan"
             self._transition(AgentState.AWAITING_APPROVAL)
         return self._command("plan", command_id, dataset_id, [confirmed], action)
 
-    def approve_plan(self, *, dataset_id, command_id, confirmed=False):
+    def approve_plan(self, *, dataset_id, command_id, confirmed=False, semantic_choices=None):
         def action():
             self._check(self._state == AgentState.AWAITING_APPROVAL and self._approval == "plan")
+            if self._semantic is not None:
+                candidate = agent_semantic.with_choices(self._semantic, semantic_choices)
+                pending = agent_semantic.task_ambiguities(candidate, self._steps)
+                self._check(not pending, "分析计划中存在未确认的业务口径，请先选择后再批准。")
+                self._semantic = candidate
             self._plan_approved, self._approval = True, None
             self._approved_plan_digest = self._plan_digest()
             self._transition(AgentState.PLANNED)
@@ -362,7 +416,27 @@ class AgentRunner:
             with self._lock:
                 self._check(self._state == AgentState.AWAITING_APPROVAL and self._approval == "plan")
                 return self.cancel(dataset_id=dataset_id)
-        return self._command("approve_plan", command_id, dataset_id, [confirmed], action)
+        return self._command("approve_plan", command_id, dataset_id, [confirmed, semantic_choices], action)
+
+    def _sql_validator(self):
+        """生成阶段的校验链：白名单（generate_sql 内）→ 语义口径 → 分析契约。
+
+        两条校验均为显式注入；失败在生成时终止，不产生可批准执行的候选 SQL。
+        """
+        validators = []
+        if self._semantic is not None:
+            validators.append(agent_semantic.semantic_validator(self._semantic))
+        if self._contract is not None:
+            validators.append(analysis_contract.contract_validator(self._contract))
+        if not validators:
+            return None
+
+        def validate(sql, frame):
+            for item in validators:
+                sql = item(sql, frame)
+            return sql
+
+        return validate
 
     def generate_step(self, *, dataset_id, command_id, confirmed=False):
         def action():
@@ -372,7 +446,16 @@ class AgentRunner:
             self._check_approved_plan()
             self._check(len(self._results) < len(self._steps))
             question = self._step_question()
-            proposal = generate_sql(self._frame, question, self._model, confirmed=True)
+            if self._semantic is not None:
+                # 每一步在请求模型之前重新核对口径；未选择不调用模型、不生成 SQL。
+                self._check(not agent_semantic.step_ambiguities(self._semantic, question),
+                            "当前步骤仍有未确认的业务口径，请先选择后再生成 SQL。")
+            metadata = self._semantic.metadata() if self._semantic else None
+            # 契约校验前移到 SQL 生成后：同一套 validate_contract 在生成阶段先跑一遍，
+            # 不通过则没有候选 SQL、不进入执行审批；执行阶段仍保留第二次核对。
+            validator = self._sql_validator()
+            proposal = generate_sql(self._frame, question, self._model, confirmed=True,
+                                    semantic_metadata=metadata, extra_validator=validator)
             if proposal.sql is None:
                 raise AIAnalysisError("业务口径需要澄清，请修改目标后新建任务。",
                                       category="SQL_CLARIFICATION_REQUIRED")
@@ -392,6 +475,12 @@ class AgentRunner:
                 raise AgentError("候选 SQL 已变化，旧审批不能使用。", category="APPROVAL_INVALIDATED")
             self._phase = "SQL安全校验"
             validate_proposal_sql(self._proposal.sql, self._frame)
+            if self._semantic is not None:
+                agent_semantic.validate_sql_against_semantics(self._proposal.sql, self._frame, self._semantic)
+            if self._contract is not None:
+                # 契约逐项核对在第一条 SQL 真正执行前完成；任一不符即终止，不执行查询。
+                self._contract_check = analysis_contract.validate_contract(
+                    self._proposal.sql, self._frame, self._contract)
             self._transition(AgentState.RUNNING)
             self._phase = "SQL执行"
             self._sql_submitted = True
@@ -438,7 +527,9 @@ class AgentRunner:
         return f"用户目标：{self._goal}\n已批准的当前步骤：{step.title}\n分析问题：{step.question}"
 
     def _plan_digest(self):
-        content = [self._goal, self._dataset_id, [[step.title, step.question] for step in self._steps]]
+        content = [self._goal, self._dataset_id, [[step.title, step.question] for step in self._steps],
+                   self._semantic.binding if self._semantic else None,
+                   self._contract.contract_id if self._contract else None]
         return hashlib.sha256(encode_json(content).encode("utf-8")).hexdigest()
 
     def _check_approved_plan(self):
@@ -455,8 +546,12 @@ class AgentRunner:
             self._active()
             self._check(self._plan_approved and self._state in
                         {AgentState.PLANNED, AgentState.STEP_COMPLETED})
-            payload = build_generation_payload(self._frame, self._step_question())
-            return [{"role": "system", "content": GENERATION_PROMPT},
+            metadata = self._semantic.metadata() if self._semantic else None
+            payload = build_generation_payload(self._frame, self._step_question(),
+                                               semantic_metadata=metadata)
+            prompt = GENERATION_PROMPT + (agent_semantic.SEMANTIC_PROMPT_SUFFIX
+                                          if metadata is not None else "")
+            return [{"role": "system", "content": prompt},
                     {"role": "user", "content": encode_json(payload)}]
 
     def inspect_current_schema(self, *, dataset_id):

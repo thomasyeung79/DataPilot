@@ -35,3 +35,5 @@ reports/
 *.xlsm
 *.zip
 !examples/demo_income.csv
+# 精确忽略本地验收截图，不删除或移动文件，也不排除其它 test-results 内容
+test-results/foundation-desktop.png

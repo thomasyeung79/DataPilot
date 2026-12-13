@@ -1,0 +1,412 @@
+"""V5.2 分析契约：把用户确认的口径编译为不可变契约，并在执行前逐项核对 AST。
+
+本模块是纯服务层：不创建 Provider、不读取 .env、不连接 Streamlit、不访问数据行。
+契约只包含用户明确确认或显式选择的内容；未定义的条件保持未知，不由系统猜测。
+校验复用现有 SQL AST 白名单（validate_proposal_sql），不扩大任何 SQL 能力。
+"""
+
+from dataclasses import dataclass
+import hashlib
+
+from sqlglot import exp, parse_one
+
+from src.ai_analysis import AIAnalysisError, encode_json, validate_proposal_sql
+from src.agent_semantic import AgentSemanticContext
+
+TABLE_NAME = "uploaded_data"
+MAX_FILTER_CHARS = 200
+
+# NULL / 零值处理只接受白名单内已实现的固定规则；其余一律不支持。
+NULL_RULE_RATIO_DENOMINATOR_ZERO = "ratio_denominator_zero_null"
+SUPPORTED_NULL_RULES = frozenset({NULL_RULE_RATIO_DENOMINATOR_ZERO})
+
+# 每一项契约都有固定中文类别，便于审计；消息不含 SQL 文本、数据值或异常正文。
+CONTRACT_TABLE = "CONTRACT_TABLE"
+CONTRACT_AGGREGATION = "CONTRACT_AGGREGATION"
+CONTRACT_GROUP_BY = "CONTRACT_GROUP_BY"
+CONTRACT_FILTER = "CONTRACT_FILTER"
+CONTRACT_FIELD = "CONTRACT_FIELD"
+CONTRACT_NULL_RULE = "CONTRACT_NULL_RULE"
+CONTRACT_UNSUPPORTED = "CONTRACT_UNSUPPORTED"
+
+_MESSAGES = {
+    CONTRACT_TABLE: "候选 SQL 的数据表与已确认契约不一致，未执行。",
+    CONTRACT_AGGREGATION: "候选 SQL 的指标字段或聚合口径与已确认契约不一致，未执行。",
+    CONTRACT_GROUP_BY: "候选 SQL 的分组字段与已确认契约不一致，未执行。",
+    CONTRACT_FILTER: "候选 SQL 的过滤条件与用户确认的结果不一致，未执行。",
+    CONTRACT_FIELD: "候选 SQL 引用了契约之外的字段，未执行。",
+    CONTRACT_NULL_RULE: "候选 SQL 的零值处理与已确认契约不一致，未执行。",
+    CONTRACT_UNSUPPORTED: "该契约表达式不在当前已实现能力内，未执行；未扩大 SQL 白名单。",
+}
+
+
+@dataclass(frozen=True)
+class ContractDiagnostic:
+    """契约拒绝的脱敏结构化诊断，只含类别、项目代码与字段名。
+
+    不含 SQL 文本、请求正文、数据值、异常正文、密钥或路径；供评测报告逐案例记录。
+    """
+
+    code: str
+    category: str
+    item: str
+    expected_fields: tuple[str, ...] = ()
+    actual_fields: tuple[str, ...] = ()
+
+
+# 分组不匹配专用诊断码：明确区分契约期望分组与候选实际分组。
+DIAG_GROUP_BY_MISMATCH = "EXPECTED_VS_ACTUAL_GROUP_BY_MISMATCH"
+
+
+class ContractError(AIAnalysisError):
+    """可展示的契约错误；category 固定，diagnostics 为脱敏结构化诊断。"""
+
+    def __init__(self, category, *, item=None, diagnostics=()):
+        super().__init__(_MESSAGES[category], category=category)
+        self.item = item or category
+        self.diagnostics = tuple(diagnostics) or (
+            ContractDiagnostic(code=f"CONTRACT_REJECTED_{category}",
+                               category=category, item=self.item),
+        )
+
+
+@dataclass(frozen=True)
+class FilterTerm:
+    """用户明确选择的单个等值过滤条件，value 为已规范化的字面量文本。"""
+
+    field: str
+    op: str
+    value_text: str
+
+    def display(self) -> str:
+        return f"{self.field} {self.op} {self.value_text}"
+
+
+@dataclass(frozen=True)
+class AnalysisContract:
+    """不可变分析契约；所有集合均为 tuple，构造后不提供改写入口。"""
+
+    contract_id: str
+    dataset_id: str
+    semantic_binding: str
+    metric_name: str
+    metric_business_name: str
+    unit: str
+    method: str
+    expected_aggregations: tuple[tuple[str, tuple[str, ...], bool], ...]
+    expected_groups: tuple[str, ...]
+    allowed_fields: tuple[str, ...]
+    filters: tuple[FilterTerm, ...]
+    null_rules: tuple[str, ...]
+    ratio_denominator: str | None
+    summary: tuple[str, ...]
+
+    def describe(self) -> tuple[str, ...]:
+        return self.summary
+
+
+@dataclass(frozen=True)
+class ContractCheck:
+    """一次通过的契约校验结果，供报告复核"用户要求什么 vs 实际执行什么"。"""
+
+    contract_id: str
+    dataset_id: str
+    sql: str
+    passed: bool
+    checks: tuple[tuple[str, str], ...]
+
+    def describe(self) -> tuple[str, ...]:
+        return tuple(f"{item}：{result}" for item, result in self.checks)
+
+
+def _literal_text(value):
+    if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+        raise ContractError(CONTRACT_UNSUPPORTED, item="过滤值类型")
+    if isinstance(value, str):
+        if not value or len(value) > MAX_FILTER_CHARS or any(ord(ch) < 32 for ch in value):
+            raise ContractError(CONTRACT_UNSUPPORTED, item="过滤值格式")
+        return exp.Literal.string(value).sql(dialect="duckdb")
+    return exp.Literal.number(str(value)).sql(dialect="duckdb")
+
+
+def _normalize_filters(filters, config):
+    terms = []
+    for item in filters or ():
+        if not isinstance(item, dict) or set(item) != {"field", "op", "value"}:
+            raise ContractError(CONTRACT_UNSUPPORTED, item="过滤条件格式")
+        field, op, value = item["field"], item["op"], item["value"]
+        if field not in config.data["fields"] or config.data["fields"][field]["role"] == "metric":
+            raise ContractError(CONTRACT_FIELD, item="过滤字段")
+        if not isinstance(op, str) or op.strip() != "=":
+            raise ContractError(CONTRACT_UNSUPPORTED, item="过滤操作符")
+        terms.append(FilterTerm(field, "=", _literal_text(value)))
+    if len({term.field for term in terms}) != len(terms):
+        raise ContractError(CONTRACT_UNSUPPORTED, item="重复过滤字段")
+    return tuple(sorted(terms, key=lambda term: (term.field, term.value_text)))
+
+
+def _normalize_null_rules(null_rules, *, is_ratio):
+    rules = null_rules or ()
+    if not isinstance(rules, (tuple, list, frozenset, set)):
+        raise ContractError(CONTRACT_UNSUPPORTED, item="NULL/零值规则格式")
+    normalized = tuple(sorted(set(rules)))
+    if not set(normalized) <= SUPPORTED_NULL_RULES:
+        raise ContractError(CONTRACT_UNSUPPORTED, item="NULL/零值规则")
+    if NULL_RULE_RATIO_DENOMINATOR_ZERO in normalized and not is_ratio:
+        raise ContractError(CONTRACT_UNSUPPORTED, item="零值规则适用指标")
+    return normalized
+
+
+def build_contract(context: AgentSemanticContext, *, filters=None, null_rules=None) -> AnalysisContract:
+    """从已确认的语义上下文编译契约；filters/null_rules 必须由调用方显式传入。
+
+    未传入的过滤与零值规则保持"未定义"，校验时不假定任何条件存在。
+    """
+    if not isinstance(context, AgentSemanticContext):
+        raise ContractError(CONTRACT_UNSUPPORTED, item="语义上下文类型")
+    config, spec, metric = context.config, context.spec, context.spec["metric"]
+    is_ratio = "numerator_field" in metric
+
+    time_field = config.data["time_buckets"].get(spec["time_bucket"])
+    groups = tuple(sorted(field for field in (spec["dimension"], time_field) if field))
+    allowed = set(groups)
+    if is_ratio:
+        allowed.update((metric["numerator_field"], metric["denominator_field"]))
+        expected_aggs = (
+            ("SUM", (metric["numerator_field"],), False),
+            ("SUM", (metric["denominator_field"],), False),
+        )
+    else:
+        allowed.add(metric["field"])
+        expected_aggs = ((metric["aggregation"], (metric["field"],), False),)
+
+    terms = _normalize_filters(filters, config)
+    allowed.update(term.field for term in terms)
+    rules = _normalize_null_rules(null_rules, is_ratio=is_ratio)
+
+    fingerprint_payload = [
+        context.dataset_id, context.binding, spec["metric_name"],
+        [list(item) for item in expected_aggs], list(groups),
+        [[term.field, term.op, term.value_text] for term in terms], list(rules),
+    ]
+    contract_id = hashlib.sha256(
+        encode_json(fingerprint_payload).encode("utf-8")).hexdigest()
+
+    method = ("SUM(分子)/SUM(分母)" if is_ratio else f"{metric['aggregation']}(字段)")
+    summary = (
+        f"契约编号：{contract_id[:16]}",
+        f"数据集：{context.dataset_id}",
+        f"指标：{spec['metric_name']}（{metric['business_name']}，{method}，单位 {spec['unit']}）",
+        f"分组维度：{'、'.join(groups) if groups else '无（全表聚合）'}",
+        f"过滤条件：{'；'.join(term.display() for term in terms) if terms else '无'}",
+        f"NULL/零值规则：{'分母为0返回NULL' if NULL_RULE_RATIO_DENOMINATOR_ZERO in rules else '无'}",
+    )
+    return AnalysisContract(
+        contract_id=contract_id, dataset_id=context.dataset_id,
+        semantic_binding=context.binding, metric_name=spec["metric_name"],
+        metric_business_name=metric["business_name"], unit=spec["unit"], method=method,
+        expected_aggregations=expected_aggs, expected_groups=groups,
+        allowed_fields=tuple(sorted(allowed)), filters=terms, null_rules=rules,
+        ratio_denominator=metric["denominator_field"] if is_ratio else None,
+        summary=summary)
+
+
+def _alias_map(tree):
+    mapping = {}
+    for alias in tree.find_all(exp.Alias):
+        name = alias.alias_or_name
+        target = alias.this
+        while isinstance(target, exp.Paren):
+            target = target.this
+        if name and isinstance(target, exp.Column) and name != target.name:
+            mapping[name] = target.name
+    return mapping
+
+
+def _resolve(name, alias_map):
+    seen = set()
+    while name in alias_map and name not in seen:
+        seen.add(name)
+        name = alias_map[name]
+    return name
+
+
+def _signature(node):
+    name = node.sql_name().upper()
+    columns = tuple(sorted(column.name for column in node.find_all(exp.Column)))
+    return name, columns, bool(node.args.get("distinct"))
+
+
+def _in_having(node):
+    parent = node.parent
+    while parent is not None:
+        if isinstance(parent, exp.Having):
+            return True
+        parent = parent.parent
+    return False
+
+
+def _aggregations(tree):
+    """投影中的聚合签名；HAVING 内的聚合单独校验，避免零值保护被重复计入。"""
+    return tuple(_signature(node) for node in tree.find_all(exp.AggFunc)
+                 if not _in_having(node))
+
+
+def _having_aggregations(tree):
+    return tuple(_signature(node) for node in tree.find_all(exp.AggFunc)
+                 if _in_having(node))
+
+
+def _unwrap(node):
+    while isinstance(node, exp.Paren):
+        node = node.this
+    return node
+
+
+def _group_fields(tree, alias_map):
+    found = set()
+    for group in tree.find_all(exp.Group):
+        columns = tuple(group.find_all(exp.Column))
+        if not columns:
+            raise ContractError(CONTRACT_UNSUPPORTED, item="分组表达式")
+        found.update(_resolve(column.name, alias_map) for column in columns)
+    return frozenset(found)
+
+
+def _parse_equality(node, alias_map, out):
+    """只解析由 AND /括号连接的等值比较；其他形式视为契约不支持。"""
+    if isinstance(node, exp.Paren):
+        return _parse_equality(node.this, alias_map, out)
+    if isinstance(node, exp.And):
+        return (_parse_equality(node.left, alias_map, out)
+                and _parse_equality(node.right, alias_map, out))
+    if isinstance(node, exp.EQ):
+        left, right = node.left, node.right
+        if isinstance(left, exp.Column) and isinstance(right, exp.Literal):
+            out.append((_resolve(left.name, alias_map), "=", right.sql(dialect="duckdb")))
+            return True
+        if isinstance(right, exp.Column) and isinstance(left, exp.Literal):
+            out.append((_resolve(right.name, alias_map), "=", left.sql(dialect="duckdb")))
+            return True
+    return False
+
+
+def _is_zero_guard(node, denominator):
+    """识别比率分母非零保护：SUM(分母) <> 0，它是已定义规则而非用户过滤。"""
+    if denominator is None or not isinstance(node, exp.NEQ):
+        return False
+    left, right = node.left, node.right
+    for candidate, literal in ((left, right), (right, left)):
+        if not isinstance(candidate, exp.AggFunc) or not isinstance(literal, exp.Literal):
+            continue
+        if candidate.sql_name().upper() != "SUM" or literal.sql(dialect="duckdb") != "0":
+            continue
+        fields = {column.name for column in candidate.find_all(exp.Column)}
+        if fields == {denominator}:
+            return True
+    return False
+
+
+def _filter_terms(tree, alias_map, denominator):
+    """收集 WHERE 与 HAVING 中的过滤；零值保护单独归入 null 规则，不计入过滤。"""
+    found = []
+    for holder in list(tree.find_all(exp.Where)) + list(tree.find_all(exp.Having)):
+        condition = _unwrap(holder.this)
+        if _is_zero_guard(condition, denominator):
+            continue
+        parsed = []
+        if not _parse_equality(condition, alias_map, parsed):
+            raise ContractError(CONTRACT_UNSUPPORTED, item="过滤表达式")
+        found.extend(parsed)
+    return tuple(found)
+
+
+def _zero_guard_count(tree, denominator):
+    count = 0
+    for having in tree.find_all(exp.Having):
+        for node in having.walk():
+            if _is_zero_guard(node, denominator):
+                count += 1
+    return count
+
+
+def validate_contract(sql, frame, contract: AnalysisContract) -> ContractCheck:
+    """在现有白名单校验之后，逐项核对契约；任一不符即拒绝，不返回可执行结果。"""
+    canonical = validate_proposal_sql(sql, frame)
+    try:
+        tree = parse_one(canonical, read="duckdb")
+    except Exception:
+        raise ContractError(CONTRACT_UNSUPPORTED, item="SQL结构") from None
+
+    tables = {table.name.lower() for table in tree.find_all(exp.Table)}
+    if tables != {TABLE_NAME}:
+        raise ContractError(CONTRACT_TABLE)
+
+    alias_map = _alias_map(tree)
+    denominator = contract.ratio_denominator
+
+    if tuple(sorted(_aggregations(tree))) != tuple(sorted(contract.expected_aggregations)):
+        raise ContractError(CONTRACT_AGGREGATION)
+    # HAVING 中只允许已定义的分母非零保护所用聚合，不能夹带其他口径。
+    having_aggs = _having_aggregations(tree)
+    allowed_having = ("SUM", (denominator,), False) if denominator else None
+    for signature in having_aggs:
+        if signature != allowed_having:
+            raise ContractError(CONTRACT_AGGREGATION, item="过滤内聚合口径")
+
+    actual_groups = _group_fields(tree, alias_map)
+    if actual_groups != frozenset(contract.expected_groups):
+        # 结构化诊断只记录字段名，用于区分"期望分组"与"实际分组"，不记录 SQL 或数据值。
+        raise ContractError(CONTRACT_GROUP_BY, diagnostics=(
+            ContractDiagnostic(code=DIAG_GROUP_BY_MISMATCH,
+                               category=CONTRACT_GROUP_BY, item="分组字段",
+                               expected_fields=tuple(contract.expected_groups),
+                               actual_fields=tuple(sorted(actual_groups))),
+        ))
+
+    expected_filters = tuple((term.field, term.op, term.value_text) for term in contract.filters)
+    if tuple(sorted(_filter_terms(tree, alias_map, denominator))) != tuple(sorted(expected_filters)):
+        raise ContractError(CONTRACT_FILTER)
+
+    allowed = set(contract.allowed_fields) | set(alias_map)
+    allowed.update(alias.alias_or_name for alias in tree.find_all(exp.Alias) if alias.alias_or_name)
+    for column in tree.find_all(exp.Column):
+        if column.name not in allowed:
+            raise ContractError(CONTRACT_FIELD)
+
+    # 声明了零值规则则必须且只能出现分母非零保护；未声明则不允许该结构。
+    guards = _zero_guard_count(tree, denominator)
+    if NULL_RULE_RATIO_DENOMINATOR_ZERO in contract.null_rules:
+        if guards < 1:
+            raise ContractError(CONTRACT_NULL_RULE, item="缺少分母非零保护")
+    elif guards:
+        raise ContractError(CONTRACT_NULL_RULE, item="未声明的零值处理")
+
+    checks = (
+        ("数据表", "通过"), ("指标与聚合口径", "通过"), ("分组字段", "通过"),
+        ("过滤条件", "通过"), ("字段范围", "通过"), ("NULL/零值规则", "通过"),
+    )
+    return ContractCheck(contract.contract_id, contract.dataset_id, canonical, True, checks)
+
+
+def contract_validator(contract: AnalysisContract):
+    """返回可注入 generate_sql 的校验回调；失败即拒绝，不让候选 SQL 进入审批。"""
+    def validate(sql, frame):
+        return validate_contract(sql, frame, contract).sql
+    return validate
+
+
+def build_contract_report(contract: AnalysisContract | None, check: ContractCheck | None,
+                          executed_sql: tuple[str, ...], *, failure_category=None) -> dict:
+    """组织报告的契约内容、实际 SQL 与校验结果；只引用传入对象，不访问数据行。"""
+    if contract is None:
+        return {"contract": (), "sql": tuple(executed_sql), "check": (),
+                "result": "未启用分析契约", "failure": failure_category or ""}
+    result = "通过" if check is not None and check.passed else ("未通过" if failure_category else "未执行")
+    return {
+        "contract": contract.describe(),
+        "sql": tuple(executed_sql),
+        "check": check.describe() if check is not None else (),
+        "result": result,
+        "failure": failure_category or "",
+    }

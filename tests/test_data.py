@@ -2,14 +2,30 @@
 
 from io import BytesIO
 import unittest
+from unittest.mock import patch
+from zipfile import ZIP_DEFLATED, ZipFile
 
 import pandas as pd
+from openpyxl import Workbook
 
 from src.data_loader import DataReadError, MAX_FILE_BYTES, list_sheets, read_data
 from src.profiling import summarize_fields
 
 
 class DataTests(unittest.TestCase):
+    @staticmethod
+    def sparse_workbook(far_cell):
+        workbook = Workbook()
+        sheet = workbook.active
+        sheet.title = "稀疏表"
+        sheet["A1"] = "start"
+        sheet[far_cell] = 42
+        workbook.create_sheet("正常表").append(["值"])
+        workbook["正常表"].append([3])
+        buffer = BytesIO()
+        workbook.save(buffer)
+        return buffer.getvalue()
+
     def test_csv_and_profile(self):
         frame = read_data("姓名,金额\n小王,12\n小李,\n".encode("utf-8-sig"), "样例.CSV")
         self.assertEqual(frame.shape, (2, 2))
@@ -45,6 +61,54 @@ class DataTests(unittest.TestCase):
         frame = read_data(b"a,b\n", "test.csv")
         self.assertEqual(frame.shape, (0, 2))
         self.assertEqual(summarize_fields(frame)["缺失率（%）"].tolist(), [0.0, 0.0])
+
+    def test_sparse_sheet_rejected_before_pandas_and_other_sheet_works(self):
+        data = self.sparse_workbook("XFD513")
+        self.assertLess(len(data), 10 * 1024)
+        self.assertEqual(list_sheets(data), ["稀疏表", "正常表"])
+        self.assertEqual(read_data(data, "样例.xlsx", "正常表")["值"].tolist(), [3])
+        with patch("src.data_loader.pd.read_excel") as read_excel:
+            with self.assertRaisesRegex(DataReadError, "列数超过"):
+                read_data(data, "样例.xlsx")
+            read_excel.assert_not_called()
+
+    def test_understated_dimension_does_not_hide_sparse_coordinates(self):
+        original = self.sparse_workbook("XFD513")
+        rewritten = BytesIO()
+        with ZipFile(BytesIO(original)) as source, ZipFile(rewritten, "w", ZIP_DEFLATED) as target:
+            for name in source.namelist():
+                content = source.read(name)
+                if name == "xl/worksheets/sheet1.xml":
+                    self.assertIn(b'<dimension ref="A1:XFD513"', content)
+                    content = content.replace(b'<dimension ref="A1:XFD513"', b'<dimension ref="A1:A1"')
+                target.writestr(name, content)
+        with patch("src.data_loader.pd.read_excel") as read_excel:
+            with self.assertRaisesRegex(DataReadError, "列数超过"):
+                read_data(rewritten.getvalue(), "样例.xlsx", "稀疏表")
+            read_excel.assert_not_called()
+
+    def test_row_and_expanded_cell_limits(self):
+        # ALL 是第1000列；单轴都在上限内，但跨两行的最大坐标决定展开面积。
+        for coordinate, message in (("A100002", "行数超过"), ("ALL1001", "按实际坐标展开超过")):
+            with self.subTest(coordinate=coordinate), patch("src.data_loader.pd.read_excel") as read_excel:
+                with self.assertRaisesRegex(DataReadError, message):
+                    read_data(self.sparse_workbook(coordinate), "样例.xlsx")
+                read_excel.assert_not_called()
+
+    def test_zip_sizes_checked_before_opening_workbook(self):
+        data = self.sparse_workbook("A2")
+        with ZipFile(BytesIO(data)) as archive:
+            sizes = [member.file_size for member in archive.infolist()]
+        cases = (("MAX_XLSX_MEMBER_BYTES", max(sizes) - 1, "单个 ZIP 成员"),
+                 ("MAX_XLSX_UNCOMPRESSED_BYTES", sum(sizes) - 1, "总体积"))
+        for limit, threshold, message in cases:
+            with self.subTest(limit=limit), patch(f"src.data_loader.{limit}", threshold), \
+                    patch("src.data_loader.pd.ExcelFile") as excel_file:
+                with self.assertRaisesRegex(DataReadError, message):
+                    list_sheets(data)
+                with self.assertRaisesRegex(DataReadError, message):
+                    read_data(data, "样例.xlsx", "正常表")
+                excel_file.assert_not_called()
 
     def test_invalid_files(self):
         cases = [(b"", "a.csv"), (b" \n", "a.csv"), (b"bad", "a.xlsx"),
