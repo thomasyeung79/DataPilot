@@ -123,10 +123,15 @@ class PosixLimitLogicTests(unittest.TestCase):
                 self.assertEqual(calls, [])
 
     def test_baseline_reader_rejects_bad_content(self):
-        for content in ("", "not-a-number\n", "0 0 0 0\n", "-1 0 0 0\n"):
-            with self.subTest(content=content):
-                self.statm.write_text(content, encoding="ascii")
-                self.assertIsNone(pl._virtual_memory_bytes())
+        # 显式指向临时文件，避免 POSIX 主机上误读真实的 /proc/self/statm。
+        with patch.object(pl, "_PROC_STATM_PATH", str(self.statm)), \
+                patch.object(pl, "_PAGE_SIZE", self.page_size):
+            self.statm.write_text("4096 100 100 1 0 0 0\n", encoding="ascii")
+            self.assertEqual(pl._virtual_memory_bytes(), self.baseline)
+            for content in ("", "not-a-number\n", "0 0 0 0\n", "-1 0 0 0\n"):
+                with self.subTest(content=content):
+                    self.statm.write_text(content, encoding="ascii")
+                    self.assertIsNone(pl._virtual_memory_bytes())
 
 
 class ProcessLimitIntegrationTests(unittest.TestCase):

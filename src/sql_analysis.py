@@ -159,6 +159,10 @@ def _execute(frame: pd.DataFrame, sql: str, limits: QueryLimits) -> QueryResult:
 def _worker(sender, frame, sql, limits):
     """资源限制生效后才开始解析和执行；错误不向用户泄露路径或底层堆栈。"""
     try:
+        # spawn 进程已加载 pandas；先加载查询期所需的重量级 C 扩展与解析器，
+        # 让 POSIX 相对 RLIMIT_AS 的基线覆盖模块加载，限制只约束查询执行期。
+        import duckdb
+        import sqlglot
         from src.process_limits import limit_process_memory
 
         memory_handle = limit_process_memory(limits.process_memory_mb)
