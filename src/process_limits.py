@@ -2,65 +2,42 @@
 
 import os
 
-_PROC_STATM_PATH = "/proc/self/statm"
-try:
-    _PAGE_SIZE = os.sysconf("SC_PAGE_SIZE")
-except (AttributeError, OSError, ValueError):
-    _PAGE_SIZE = 4096
+_PROC_SELF_STATUS = "/proc/self/status"
 
 
 def _is_windows():
     return os.name == "nt"
 
 
-def _virtual_memory_bytes():
-    """返回当前进程虚拟地址空间字节数；无法测量时返回 None，由调用方失败关闭。"""
-    try:
-        with open(_PROC_STATM_PATH, "r", encoding="ascii") as handle:
-            pages = int(handle.read().split()[0])
-    except (OSError, ValueError, IndexError):
-        return None
-    if pages <= 0:
-        return None
-    return pages * _PAGE_SIZE
+def _posix_memory_guard():
+    """POSIX 由父进程按 VmRSS 监控并强制回收，此处只做可监控性自检。
 
-
-def _limit_posix_memory(byte_limit):
-    """以当前虚拟地址空间为基线，只允许多分配 byte_limit 字节。
-
-    spawn 子进程进入本函数前已导入 pandas 等依赖，Linux 上其虚拟地址空间
-    通常已经超过固定 1 GB；若直接把 RLIMIT_AS 设为绝对 1 GB，后续的模块
-    导入和任何内存分配都会失败。相对基线既跨平台一致，也仍把查询可增长的
-    空间锁在 byte_limit 内，软硬上限一并锁定，不提供解除限制的途径。
+    不使用 RLIMIT_AS（虚拟地址空间）：Linux 上模块加载、线程栈与 DuckDB 的
+    地址预留会让 VMS 远大于真实内存用量，绝对或相对上限都会误杀正常查询。
+    自检失败即失败关闭，不降级为无监控运行。
     """
-    import resource
-
-    baseline = _virtual_memory_bytes()
-    if baseline is None:
-        raise OSError("无法测量查询进程虚拟内存基线，拒绝执行查询。")
-    _soft, hard = resource.getrlimit(resource.RLIMIT_AS)
-    ceiling = baseline + byte_limit
-    if hard != resource.RLIM_INFINITY and hard < ceiling:
-        ceiling = hard
-    if ceiling <= baseline:
-        raise OSError("查询进程可用虚拟地址空间不足，拒绝执行查询。")
-    resource.setrlimit(resource.RLIMIT_AS, (ceiling, ceiling))
+    try:
+        with open(_PROC_SELF_STATUS, "r", encoding="ascii") as handle:
+            readable = any(line.startswith("VmRSS:") for line in handle)
+    except OSError as exc:
+        raise OSError("无法建立 POSIX 内存监控基线，拒绝执行查询。") from exc
+    if not readable:
+        raise OSError("无法读取进程内存状态，拒绝执行查询。")
     return None
 
 
 def limit_process_memory(megabytes: int):
-    """Windows 限制进程提交内存；POSIX 在虚拟地址空间基线上限制可增长量。
+    """Windows 限制进程提交内存；POSIX 校验可监控性后交给父进程按 RSS 回收。
 
-    返回需要保留到进程结束的句柄（POSIX 无句柄）。参数非法、基线不可测、
-    已有硬限制不足或系统调用失败一律抛异常，由 sql_analysis._worker 转成
-    拒绝执行，绝不降级为无限制运行。
+    返回需要保留到进程结束的句柄（POSIX 无句柄）。参数非法或自检失败一律
+    抛异常，由 sql_analysis._worker 转成拒绝执行，绝不降级为无限制运行。
     """
     if not isinstance(megabytes, int) or isinstance(megabytes, bool) or megabytes <= 0:
         raise OSError("查询内存限制参数无效，拒绝执行查询。")
-    byte_limit = megabytes * 1024 * 1024
     if not _is_windows():
-        return _limit_posix_memory(byte_limit)
+        return _posix_memory_guard()
 
+    byte_limit = megabytes * 1024 * 1024
     import ctypes
     from ctypes import wintypes
 
