@@ -206,6 +206,21 @@ class CatalogCoreTests(unittest.TestCase):
         self.assertEqual(raised.exception.category, CATALOG_REVISION)
         self.assertEqual(r2.revision, 2)
 
+    def test_oversized_revision_is_rejected_before_unbounded_read(self):
+        path = self.base / "oversized-revision.json"
+        path.write_bytes(b"x" * (MAX_ENVELOPE_BYTES + 4096))
+        with self.assertRaises(CatalogError) as raised:
+            self.catalog._read_bytes(path)
+        self.assertEqual(raised.exception.category, CATALOG_TOO_LARGE)
+
+    def test_unknown_root_file_blocks_loading_instead_of_being_skipped(self):
+        self.catalog.save_new(EXAMPLE_SEMANTIC_JSON, DEMO)
+        stray = self.catalog.entries_dir / "README.txt"
+        stray.write_text("unexpected", encoding="utf-8")
+        with self.assertRaises(CatalogError) as raised:
+            self.catalog.list_entries()
+        self.assertEqual(raised.exception.category, CATALOG_FORMAT)
+
     def test_atomic_write_never_overwrites_and_cleans_temp_files(self):
         first = self.catalog.save_new(EXAMPLE_SEMANTIC_JSON, DEMO)
         path = self.revision_path(first)
