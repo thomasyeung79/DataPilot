@@ -54,6 +54,8 @@ class SemanticConfig:
     data: dict
     json_text: str
     fingerprint: str
+    # V5.5 配置库修订绑定令牌；手工载入为空。仅用于失效链，不参与内容指纹。
+    revision_token: str = ""
 
     def metric_names(self):
         return tuple(sorted(self.data["metrics"]))
@@ -85,6 +87,7 @@ class ControlledPlan:
     filter_value: str | None
     fields: tuple[str, ...]
     choices: dict
+    revision_token: str = ""
 
 
 @dataclass(frozen=True)
@@ -551,8 +554,8 @@ def _build_sql(config: SemanticConfig, spec, filter_field, filter_value):
 
 
 def _binding(dataset_id, config: SemanticConfig, question, choices, filter_field, filter_value, sql):
-    payload = [dataset_id, config.json_text, question.strip(), _choices_payload(choices),
-               filter_field, filter_value, sql]
+    payload = [dataset_id, config.json_text, config.revision_token, question.strip(),
+               _choices_payload(choices), filter_field, filter_value, sql]
     # encode_json 拒绝 NaN，且所有值均为本模块校验过的文本或结构。
     return hashlib.sha256(encode_json(payload).encode("utf-8")).hexdigest()
 
@@ -585,7 +588,7 @@ def build_plan(frame, config: SemanticConfig, dataset_id: str, question: str, ch
         dimension=spec["dimension"], time_bucket=spec["time_bucket"], time_field=time_field,
         filter_field=filter_field, filter_value=filter_value,
         fields=tuple(dict.fromkeys(str(field) for field in fields if field)),
-        choices=spec["choices"])
+        choices=spec["choices"], revision_token=config.revision_token)
 
 
 def execute_plan(frame, plan: ControlledPlan, *, dataset_id, config: SemanticConfig, question,
@@ -594,7 +597,8 @@ def execute_plan(frame, plan: ControlledPlan, *, dataset_id, config: SemanticCon
     if confirmed is not True:
         raise SemanticError("请先确认在当前数据集执行这条 SQL。", category="CONFIRMATION_REQUIRED")
     if (dataset_id != plan.dataset_id or question.strip() != plan.question
-            or config.fingerprint != plan.config_fingerprint):
+            or config.fingerprint != plan.config_fingerprint
+            or config.revision_token != plan.revision_token):
         raise SemanticError("数据集、问题或语义配置已变化，旧口径确认和审批已失效，请重新生成计划。",
                             category="BINDING_INVALID")
     expected = _binding(dataset_id, config, question, choices, filter_field, filter_value, plan.sql)

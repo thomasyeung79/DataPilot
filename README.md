@@ -1,10 +1,10 @@
 # DataPilot
 
-DataPilot 是面向 CSV/XLSX 的本地数据分析工具：上传文件后在本机完成数据概况与只读 SQL 分析；需要时可让模型生成 SQL 草案，但必须人工确认后才执行；还提供受控的多步骤 Agent 分析。V5 Alpha 增加本地业务语义定义、歧义确认、受控 SQL 和结果依据追踪，并把已确认的字段语义接入 Agent：规划与逐步 SQL 只外发语义元数据，口径未确认时阻断请求。V5.2 增加分析契约：把用户确认的口径编译成不可变契约，在 Agent 生成 SQL 后与执行前各用 SQLGlot AST 逐项核对一次，不符即不进入执行审批。V5.3 增加语义分析评测基准：用虚构数据检验候选 SQL 是否满足已确认契约及实际结果语义，不比较 SQL 字符串是否相同。V5.4 只提供需要显式双重授权才能运行的真实模型评测入口；当前阶段为 V5.4 安全运行元数据，未运行真实评测，离线基准仍是唯一默认路径。此前增量完善区域语义消歧：分组方向靠明确措辞判定，筛选值只来自用户已确认条件，方向不明时要求澄清。文件上传、预览、手动 SQL 和 V5 口径工作台不需要 API Key，服务只监听 `127.0.0.1`。
+DataPilot 是面向 CSV/XLSX 的本地数据分析工具：上传文件后在本机完成数据概况与只读 SQL 分析；需要时可让模型生成 SQL 草案，但必须人工确认后才执行；还提供受控的多步骤 Agent 分析。V5 Alpha 增加本地业务语义定义、歧义确认、受控 SQL 和结果依据追踪，并把已确认的字段语义接入 Agent：规划与逐步 SQL 只外发语义元数据，口径未确认时阻断请求。V5.2 增加分析契约：把用户确认的口径编译成不可变契约，在 Agent 生成 SQL 后与执行前各用 SQLGlot AST 逐项核对一次，不符即不进入执行审批。V5.3 增加语义分析评测基准：用虚构数据检验候选 SQL 是否满足已确认契约及实际结果语义，不比较 SQL 字符串是否相同。V5.4 只提供需要显式双重授权才能运行的真实模型评测入口，未运行真实评测，离线基准仍是唯一默认路径。V5.5 增加本地语义配置库：语义定义保存在应用用户数据目录，每次编辑生成不可变新修订，并把修订身份接入既有失效链；当前阶段为 V5.5 本地语义配置库。此前增量完善区域语义消歧：分组方向靠明确措辞判定，筛选值只来自用户已确认条件，方向不明时要求澄清。文件上传、预览、手动 SQL 和 V5 口径工作台不需要 API Key，服务只监听 `127.0.0.1`。
 
 技术栈（仓库实际依赖）：Python 3.12、Streamlit、Pandas、openpyxl、DuckDB 2.0.0、SQLGlot 30.30.0、requests、python-dotenv。模型走 OpenAI 兼容 Chat Completions，默认 DeepSeek `deepseek-flash`，密钥由用户自备。V5 Alpha 的语义定义使用标准库 JSON，不新增依赖。
 
-> 当前界面标识 V5 Alpha，语义接入与契约校验为 V5.2 增量。当前阶段为 V5.4 安全运行元数据（在既有 V5.4 入口上补充安全运行元数据与离线回归）；下文「当前工作区/当前阶段」均指该阶段，历史数字按版本另标为历史值。各版本验收记录按版本分别保留，见「测试」和[历次开发记录](docs/DEVELOPMENT_HISTORY.md)。
+> 当前界面标识 V5 Alpha，语义接入与契约校验为 V5.2 增量。当前阶段为 V5.5 本地语义配置库（在既有 V5.4 入口之外新增本机配置修订存储与离线回归，V5.4 真实评测路径仍未运行）；下文「当前工作区/当前阶段」均指该阶段，历史数字按版本另标为历史值。各版本验收记录按版本分别保留，见「测试」和[历次开发记录](docs/DEVELOPMENT_HISTORY.md)。
 
 ## 演示
 
@@ -24,7 +24,8 @@ DataPilot 是面向 CSV/XLSX 的本地数据分析工具：上传文件后在本
 - **V5.2 分析契约校验**：Agent 载入语义定义后，把已确认的指标、分组维度、时间粒度及用户显式选择的过滤/零值规则编译成不可变契约；SQL 生成后与执行前各用 SQLGlot 解析树逐项核对一次表、字段、聚合、分组、过滤与零值处理。生成后不符即不展示可批准的 SQL，显示固定脱敏提示并记录可审计错误类别；缺分组、换指标字段、改聚合、加未确认过滤都会被拒；空白/别名/括号/大小写等等价写法不误判。契约不通过就不执行，也不复用旧审批；不自动重试或修复 SQL。
 - **V5.3 语义分析评测基准**：内置 10 个虚构案例，标记可回答、需澄清或不支持；每个案例声明预期契约而非参考 SQL。脚本化候选经过真实语义绑定、分析契约校验和隔离 SQL 执行器，结果按行值/空值/数值近似做语义比较，等价 SQL 写法不因文本不同而误判。汇总契约通过率、歧义正确阻断率、不支持查询拒绝率、结果一致率和安全违规数。
 - **V5.3.1 近似查询变异**：对 7 个可回答案例构造 29 个适用受控错误变体（错误聚合、遗漏分组、错误指标字段、错误比率分母、额外/遗漏过滤、错误日期粒度）、21 个等价变体（别名、大小写/括号、语义等价表达式），另有 20 个明确标记为不适用的变异项。V5.3.1 增强轮的 30 个错误变体、19 个不适用项为历史值，案例口径修正后不再作为当前基准数字。错误变体必须经过真实契约校验并在执行前按预期类别拒绝，不进入 SQL 执行器；等价变体走完整离线管线验证不误拒。报告按类别列出误放行/误拒绝的分子与分母，不适用项明确标记且不计入分母，覆盖矩阵可见。报告不含数据行、密钥或模型请求正文；指标只是离线管线回归，不是真实模型准确率。
-- **V5.4 受控真实模型评测入口**：复用现有 `DATAPILOT_LIVE_API` 授权短语并追加调用方显式确认，默认运行完全离线且不读取 `.env`；案例全部基于 V5.3.1 虚构字段元数据与 7 行虚构数据，覆盖明确可回答、业务口径歧义和当前不支持三类。请求有明确最大调用数、失败也计数、不自动重试；SQL 先过现有语义校验与分析契约校验，通过后只在合成数据上用隔离执行器运行。报告逐案例记录契约、结果、澄清/拒绝、耗时与服务商实际 Token 用量（缺失保持缺失），真实模型结果与离线 Mock 基线分开统计；报告顶层另有仅在授权通过且评测启动后才生成的 `evaluated_at_utc`、`provider_label`、`model_id` 三项安全运行元数据，不含密钥或完整端点。**当前阶段（V5.4 安全运行元数据）只补充安全运行元数据与离线测试，没有真实模型验收。**
+- **V5.4 受控真实模型评测入口**：复用现有 `DATAPILOT_LIVE_API` 授权短语并追加调用方显式确认，默认运行完全离线且不读取 `.env`；案例全部基于 V5.3.1 虚构字段元数据与 7 行虚构数据，覆盖明确可回答、业务口径歧义和当前不支持三类。请求有明确最大调用数、失败也计数、不自动重试；SQL 先过现有语义校验与分析契约校验，通过后只在合成数据上用隔离执行器运行。报告逐案例记录契约、结果、澄清/拒绝、耗时与服务商实际 Token 用量（缺失保持缺失），真实模型结果与离线 Mock 基线分开统计；报告顶层另有仅在授权通过且评测启动后才生成的 `evaluated_at_utc`、`provider_label`、`model_id` 三项安全运行元数据，不含密钥或完整端点。**V5.4 安全运行元数据阶段只补充安全运行元数据与离线测试，没有真实模型验收。**
+- **V5.5 本地语义配置库**：语义定义可在本机保存、加载、复制修订、导入和导出；每次编辑只追加不可变新修订，保留版本号、UTC 时间戳与内容/结构指纹。只存语义配置和必要元数据，存储于应用用户数据目录，不写入 `examples/` 或 `data/`。复用现有严格校验与 64 KB 限制，采用临时文件 + fsync + 原子替换写入；损坏、篡改或不兼容的修订拒绝加载且不静默修补。配置绑定数据集字段结构指纹，结构变化要求重新确认；载入的修订令牌同时进入计划绑定、Agent 语义绑定、分析契约编号与 Agent 界面绑定，切换修订后旧任务、SQL 审批和分析契约失效。界面提供保存、载入、修订选择、复制修订、导入与导出入口，配置库为空时原有流程保持可用。详见[V5.5 本地语义配置库](docs/V5_5_SEMANTIC_CATALOG.md)。
 - **区域语义消歧（此前增量）**：`各区域的总收入`、`按区域统计收入` 这类带明确分组方向的措辞才按 `region` 分组；`区域A的总收入` 在用户已明确确认 `region=A` 筛选时表示单一总收入，不自动增加 `GROUP BY`；`区域收入` 这类没有分组方向、也没有具体筛选值的表述要求澄清，并提供"不分组"显式选项。筛选值只取自用户明确选择或已确认的过滤条件，语义消歧层只接收字段名，不从问题文本或数据行推断、不自动选择；分组字段名纳入语义绑定指纹。以上仍以现有分析契约与严格 AST 校验为准，SQL 白名单未改。
 - **本地约束**：不保存上传文件，不使用跨会话数据缓存，关闭 Streamlit 使用统计；模型服务地址、密钥和模型由用户自行配置，未配置时 AI 功能不启用。
 
@@ -105,9 +106,9 @@ flowchart TD
     J --> E
 ```
 
-LLM 不持有数据库连接，只返回待校验的结构化文本；解释请求与 SQL 生成请求使用不同提示和载荷。V5 口径工作台不调用模型，只按已定义口径生成本地 SQL。Agent 语义绑定由 `src/agent_semantic.py` 显式构造并传入服务层，分析契约由 `src/analysis_contract.py` 编译，在 SQL 生成后与执行前两次核对；未配置模型时，上传、概况、手动 SQL、V5 口径工作台和本地事实报告仍可使用。V5.3 评测复用同一套契约校验与安全执行器，用脚本化 Provider 替代真实模型，因此不能代表真实模型准确率。V5.4 的受控真实评测入口同样复用这套校验与执行器，但在双重显式授权前不会构造真实 Provider 或发请求；当前阶段（V5.4 安全运行元数据）未运行该入口的真实路径。区域语义消歧发生在建立语义绑定与分析契约之前：只有明确方向词才产生分组维度，已确认过滤条件只提供字段名，值不由语义层生成。
+LLM 不持有数据库连接，只返回待校验的结构化文本；解释请求与 SQL 生成请求使用不同提示和载荷。V5 口径工作台不调用模型，只按已定义口径生成本地 SQL。Agent 语义绑定由 `src/agent_semantic.py` 显式构造并传入服务层，分析契约由 `src/analysis_contract.py` 编译，在 SQL 生成后与执行前两次核对；未配置模型时，上传、概况、手动 SQL、V5 口径工作台和本地事实报告仍可使用。V5.3 评测复用同一套契约校验与安全执行器，用脚本化 Provider 替代真实模型，因此不能代表真实模型准确率。V5.4 的受控真实评测入口同样复用这套校验与执行器，但在双重显式授权前不会构造真实 Provider 或发请求；V5.5 阶段仍未运行该入口的真实路径。区域语义消歧发生在建立语义绑定与分析契约之前：只有明确方向词才产生分组维度，已确认过滤条件只提供字段名，值不由语义层生成。V5.5 配置库只在本机应用用户数据目录读写语义配置修订，不参与 SQL 生成或执行。
 
-主要模块：`app.py`（界面）；`src/data_loader.py`、`src/profiling.py`（读取与概况）；`src/sql_analysis.py`、`src/process_limits.py`（SQL 校验、隔离执行、资源限制）；`src/llm_provider.py`、`src/ai_analysis.py`、`src/ai_ui.py`（单次 AI）；`src/agent_planner.py`、`src/agent_runner.py`、`src/agent_report.py`、`src/agent_tools.py`、`src/agent_ui.py`（Agent）；`src/agent_semantic.py`（Agent 语义绑定、元数据构造与 AST 口径核对）；`src/analysis_contract.py`（V5.2 不可变分析契约与生成后/执行前两次逐项校验）；`src/semantic_v5.py`、`src/semantic_ui.py`（V5 业务语义、歧义确认、SQL 与依据追踪）；`src/evaluation.py`（离线结果评估）；`src/semantic_benchmark.py`、`scripts/run_semantic_benchmark.py`（V5.3 语义分析评测基准与报告入口）；`src/live_model_benchmark.py`、`scripts/run_live_model_benchmark.py`（V5.4 需显式授权的真实模型评测入口与报告）。
+主要模块：`app.py`（界面）；`src/data_loader.py`、`src/profiling.py`（读取与概况）；`src/sql_analysis.py`、`src/process_limits.py`（SQL 校验、隔离执行、资源限制）；`src/llm_provider.py`、`src/ai_analysis.py`、`src/ai_ui.py`（单次 AI）；`src/agent_planner.py`、`src/agent_runner.py`、`src/agent_report.py`、`src/agent_tools.py`、`src/agent_ui.py`（Agent）；`src/agent_semantic.py`（Agent 语义绑定、元数据构造与 AST 口径核对）；`src/analysis_contract.py`（V5.2 不可变分析契约与生成后/执行前两次逐项校验）；`src/semantic_v5.py`、`src/semantic_ui.py`（V5 业务语义、歧义确认、SQL 与依据追踪）、`src/semantic_catalog.py`（V5.5 本机语义配置库、不可变修订、结构指纹与原子写入）；`src/evaluation.py`（离线结果评估）；`src/semantic_benchmark.py`、`scripts/run_semantic_benchmark.py`（V5.3 语义分析评测基准与报告入口）；`src/live_model_benchmark.py`、`scripts/run_live_model_benchmark.py`（V5.4 需显式授权的真实模型评测入口与报告）。
 
 ## 工程亮点
 
@@ -144,10 +145,11 @@ py -3.12 -m venv .venv
 
 ## 测试
 
-- **V5.4 安全运行元数据（当前工作区离线验收）**：`344 passed、0 failed、2 skipped、389 subtests passed`；2 项真实 API 测试仍跳过。V5.4 报告新增 `evaluated_at_utc`（ISO 8601 UTC）、`provider_label`（未知服务商统一 `openai-compatible`，不输出完整 URL 或主机名）、`model_id`（限长 128 且限格式的模型标识）三项，只在授权通过、真实评测实际启动后由 `_runtime_metadata()` 生成；未授权、离线或配置不可用时为 `null` 且不会为了填字段读取 `.env`。模型标识按非可信配置处理，格式/长度不符或读取异常只用安全占位值 `unavailable`，异常正文、密钥、完整端点、请求/响应正文、SQL、数据值和私人路径均不进入报告；源码指纹、请求数、状态化 disclaimer、`rejection_category` 固定类别白名单与既有脱敏策略保留。`tests/test_live_model_benchmark.py` 由 19 项增至 24 项、88 个子测试，新增 4 项验证真实模式记录元数据、离线模式不读取配置、序列化不含密钥与完整端点、模型标识限长限格式与异常占位，另有 1 项验证 `rejection_category` 只接受固定类别白名单、未知类别降级为固定兜底且不写入异常正文。当前阶段（V5.4 安全运行元数据）只做代码、文档和离线测试，未运行真实评测、未调用真实 API、未设置 `DATAPILOT_LIVE_API`，也没有用当前 `.env` 补写旧报告的模型信息——旧报告当时没有这些字段，仍保留为旧版案例的历史结果。未改 SQL 白名单或 `.env`、未提交推送。完整入口：`.\\.venv\\Scripts\\python.exe scripts/run_offline_tests.py -q --disable-warnings`。依据：[V5.4 受控真实模型评测入口](docs/V5_4_LIVE_MODEL_EVALUATION.md)。
+- **V5.5 本地语义配置库（当前工作区离线验收）**：`357 passed、0 failed、2 skipped、404 subtests passed`；2 项真实 API 测试仍跳过。新增 `tests/test_semantic_catalog.py` 13 项、15 个子测试（含 2 项 Streamlit 界面回归），覆盖默认目录不在项目内、结构指纹只反映字段结构、不可变修订与元数据、复用现有严格校验与 64 KB 限制、结构变化要求重新确认、损坏/篡改/不兼容信封拒绝且不静默修补、原子写入不覆盖且清理临时文件、导出导入往返、修订令牌使计划/Agent 绑定/分析契约/Agent 界面绑定失效、空库时手工流程可用。未扩展 SQL 白名单、未读写 `.env`、未调用真实模型 API、未设置 `DATAPILOT_LIVE_API`、未改写 `v5.4.0` 标签或发布内容。完整入口：`.\\.venv\\Scripts\\python.exe scripts/run_offline_tests.py -q --disable-warnings`。依据：[V5.5 本地语义配置库](docs/V5_5_SEMANTIC_CATALOG.md)。
+- **V5.4 安全运行元数据（上一轮离线验收）**：`344 passed、0 failed、2 skipped、389 subtests passed`；2 项真实 API 测试仍跳过。V5.4 报告新增 `evaluated_at_utc`（ISO 8601 UTC）、`provider_label`（未知服务商统一 `openai-compatible`，不输出完整 URL 或主机名）、`model_id`（限长 128 且限格式的模型标识）三项，只在授权通过、真实评测实际启动后由 `_runtime_metadata()` 生成；未授权、离线或配置不可用时为 `null` 且不会为了填字段读取 `.env`。模型标识按非可信配置处理，格式/长度不符或读取异常只用安全占位值 `unavailable`，异常正文、密钥、完整端点、请求/响应正文、SQL、数据值和私人路径均不进入报告；源码指纹、请求数、状态化 disclaimer、`rejection_category` 固定类别白名单与既有脱敏策略保留。`tests/test_live_model_benchmark.py` 由 19 项增至 24 项、88 个子测试，新增 4 项验证真实模式记录元数据、离线模式不读取配置、序列化不含密钥与完整端点、模型标识限长限格式与异常占位，另有 1 项验证 `rejection_category` 只接受固定类别白名单、未知类别降级为固定兜底且不写入异常正文。该阶段只做代码、文档和离线测试，未运行真实评测、未调用真实 API、未设置 `DATAPILOT_LIVE_API`，也没有用当前 `.env` 补写旧报告的模型信息——旧报告当时没有这些字段，仍保留为旧版案例的历史结果。未改 SQL 白名单或 `.env`、未提交推送。完整入口：`.\\.venv\\Scripts\\python.exe scripts/run_offline_tests.py -q --disable-warnings`。依据：[V5.4 受控真实模型评测入口](docs/V5_4_LIVE_MODEL_EVALUATION.md)。
 - **区域语义消歧（上一轮离线验收）**：`339 passed、0 failed、2 skipped、355 subtests passed`；2 项真实 API 测试仍跳过。新增 `tests/test_region_semantic_disambiguation.py` 17 项、13 个子测试，覆盖"各区域/按区域统计"明确分组、"区域A的总收入"在已确认 `region=A` 筛选下不分组、"区域收入"要求澄清、问题文本里的 `A` 不能推断为筛选值、显式 `dimension:none`/`dimension:region` 选择、字段名不携带值、契约拒绝误加的 `GROUP BY` 与臆造 `WHERE`，以及三类表述走完整离线管线（真实契约校验 + 隔离执行器）的行为。基准 `_prepare_case` 改用案例真实问题表述并把已确认过滤条件显式传入 `build_agent_semantic`，因此 `explicit_filter_region_a_revenue` 现在是通过实际消歧管线得到标量契约，而不是绕开关键词的别名；10 个基础案例、70 个变异记录及五项指标均不变（29 个适用错误变体误放行率 0.0、21 个等价变体误拒绝率 0.0、20 个不适用项）。未设置 `DATAPILOT_LIVE_API`、未调用真实 API、未运行真实评测、未改 SQL 白名单或 `.env`、未提交推送。完整入口：`.\\.venv\\Scripts\\python.exe scripts/run_offline_tests.py -q --disable-warnings`。
 - **V5.4 离线诊断与修正（上一轮离线验收）**：`322 passed、0 failed、2 skipped、342 subtests passed`；2 项真实 API 测试仍跳过。该轮用虚构数据与离线候选 SQL 重现并修正 `explicit_filter_region_a_revenue`：问题「区域A的总收入」应为带等值过滤的**单一标量总收入**，`region` 不是分组维度；原案例在 `choices` 与 `goal` 里把它声明成维度，导致不带 `GROUP BY` 的正确候选被 `CONTRACT_GROUP_BY` 拒绝。GROUP BY 校验逻辑、SQL 白名单和通用语义推断规则均未改，错误方是案例口径声明。V5.4 报告 `disclaimer` 改为按实际状态生成：completed/有请求写明实际请求数并注明虚构小样本、不代表普遍准确率，仅离线状态才写「未发送模型请求」；契约拒绝新增脱敏 `ContractDiagnostic`，可区分期望分组与实际分组。新增回归后专项为 `tests/test_semantic_benchmark.py` 13 项、`tests/test_live_model_benchmark.py` 19 项、`tests/test_analysis_contract.py` 24 项（三文件共 56 项、111 子测试）。未设置 `DATAPILOT_LIVE_API`、未运行真实评测、未调用真实 API、未读取或修改 `.env`、未提交推送。完整入口：`.\\.venv\\Scripts\\python.exe scripts/run_offline_tests.py -q --disable-warnings`；默认离线查看入口报告：`.\\.venv\\Scripts\\python.exe scripts/run_live_model_benchmark.py`。依据：[V5.4 受控真实模型评测入口](docs/V5_4_LIVE_MODEL_EVALUATION.md)。
-- **V5.3.1 语义评测变异增强（上一轮离线验收）**：`300 passed、0 failed、2 skipped、286 subtests passed`；该轮 `tests/test_semantic_benchmark.py` 为 12 项、49 个子测试，2 项真实 API 测试仍跳过，该轮未调用真实模型、未设置或启用 `DATAPILOT_LIVE_API`。基准报告 10 个基础案例、70 个变异记录：30 个错误变体 `false_allow_numerator=0`（误放行率 0.0）、21 个等价变体 `false_reject_numerator=0`（误拒绝率 0.0）、19 个不适用项不计入分母；原有五项指标仍为 `contract_pass_rate=1.0`、`ambiguity_block_rate=1.0`、`unsupported_reject_rate=1.0`、`result_consistency_rate=1.0`、`safety_violations=0`，仅为离线 Mock 管线回归指标。上述 30/19 为该轮历史值；案例口径修正后当前 V5.3 变异基准为 29 个错误变体、21 个等价变体、20 个不适用项，见当前阶段（V5.4 安全运行元数据）记录。完整入口：`.\.venv\Scripts\python.exe scripts/run_offline_tests.py -q --disable-warnings`；单看报告：`.\.venv\Scripts\python.exe scripts/run_semantic_benchmark.py`。依据：[V5.3 语义分析评测基准](docs/V5_3_SEMANTIC_BENCHMARK.md)。
+- **V5.3.1 语义评测变异增强（上一轮离线验收）**：`300 passed、0 failed、2 skipped、286 subtests passed`；该轮 `tests/test_semantic_benchmark.py` 为 12 项、49 个子测试，2 项真实 API 测试仍跳过，该轮未调用真实模型、未设置或启用 `DATAPILOT_LIVE_API`。基准报告 10 个基础案例、70 个变异记录：30 个错误变体 `false_allow_numerator=0`（误放行率 0.0）、21 个等价变体 `false_reject_numerator=0`（误拒绝率 0.0）、19 个不适用项不计入分母；原有五项指标仍为 `contract_pass_rate=1.0`、`ambiguity_block_rate=1.0`、`unsupported_reject_rate=1.0`、`result_consistency_rate=1.0`、`safety_violations=0`，仅为离线 Mock 管线回归指标。上述 30/19 为该轮历史值；案例口径修正后当前 V5.3 变异基准为 29 个错误变体、21 个等价变体、20 个不适用项，见 V5.4 安全运行元数据阶段记录。完整入口：`.\.venv\Scripts\python.exe scripts/run_offline_tests.py -q --disable-warnings`；单看报告：`.\.venv\Scripts\python.exe scripts/run_semantic_benchmark.py`。依据：[V5.3 语义分析评测基准](docs/V5_3_SEMANTIC_BENCHMARK.md)。
 - **V5.2 分析契约（上一轮离线验收）**：`288 passed、0 failed、2 skipped、237 subtests passed`；其中 V5 口径工作台 14 项、Agent 语义接入 7 项、分析契约 22 项回归测试。入口同上；中间值 `258 passed`、`266 passed`、`285 passed` 与 V5.2 的 `288 passed` 是历史阶段记录，不替代上面的 V5.4 总数。
 - **V4.1（历史离线验收）**：`235 passed、0 failed、2 skipped、215 subtests passed`；新增 28 项测试，2 项真实 API 测试跳过，该轮未调用真实模型。入口：`.\.venv\Scripts\python.exe scripts/run_offline_tests.py -q --disable-warnings`，该入口阻断真实配置默认加载与 HTTP。依据：[V4.1 安全与稳定性维护](docs/V4_1_SECURITY.md)。
 - **发布准备轮（2026-11-11，单独记录）**：完整离线测试 `241 passed、0 failed、2 skipped、220 subtests passed`，不替代上面的 V4.1 验收记录。依据：[发布准备说明](docs/RELEASE.md)。
@@ -173,7 +175,7 @@ try {
 }
 ```
 
-V5.4 另有[受控真实模型评测入口](docs/V5_4_LIVE_MODEL_EVALUATION.md)：`scripts/run_live_model_benchmark.py` 默认输出 `unauthorized_offline` 离线报告，不读取 `.env`、不发请求。只有同时满足现有 `DATAPILOT_LIVE_API` 授权短语与 `--authorize` 显式确认才会进入真实路径；该路径**当前阶段（V5.4 安全运行元数据）未运行**，因此没有任何真实模型评测结果。报告说明按实际状态生成，契约拒绝附带不含 SQL/请求正文/数据值的结构化诊断；三项运行元数据只在真实评测启动后写入，离线报告为 `null`，旧报告不补写模型信息。
+V5.4 另有[受控真实模型评测入口](docs/V5_4_LIVE_MODEL_EVALUATION.md)：`scripts/run_live_model_benchmark.py` 默认输出 `unauthorized_offline` 离线报告，不读取 `.env`、不发请求。只有同时满足现有 `DATAPILOT_LIVE_API` 授权短语与 `--authorize` 显式确认才会进入真实路径；该路径**V5.5 阶段仍未运行**，因此没有任何真实模型评测结果。报告说明按实际状态生成，契约拒绝附带不含 SQL/请求正文/数据值的结构化诊断；三项运行元数据只在真实评测启动后写入，离线报告为 `null`，旧报告不补写模型信息。
 
 **Mock/离线测试只证明本地安全管线、审批流程和参考结果可复现，不代表真实模型的准确率或服务商行为已验收。** 语法与字段校验通过也不代表业务口径正确。
 
@@ -186,14 +188,15 @@ V5.4 另有[受控真实模型评测入口](docs/V5_4_LIVE_MODEL_EVALUATION.md)�
 - **数据细节**：首行固定为表头；Pandas 可能把带前导零的编号识别为数字；预览不保证原始 Excel 格式；Excel 公式不执行，通常读取文件已有缓存值；空单元格及 `NA`/`NULL` 等默认标记计入缺失值。
 - **模型与隐私**：字段名、问题和结果内容可能含敏感信息，确认外发后无法撤回；服务商的数据保留、计费与可用性需自行确认。模型可能误解业务口径或给出错误 SQL；解释只基于实际发送的有限结果，`partial` 表示还有未发送的数据。
 - **运行约束**：会话状态与审计只在本地进程内存，不提供用户认证、任务持久化、跨服务器恢复或防篡改日志；取消不能保证立即中断在途 HTTP/SQL；请求预算是会话计数，不是金额硬上限。
-- **V5 Alpha 语义能力**：语义 JSON 只接受固定键和真实字段，不持久化到磁盘；未定义内容保持未知。首版只支持单指标聚合与 `SUM/SUM` 比率指标，不支持自定义公式、CASE/NULLIF、日期提取函数或跨数据集指标；比率指标必须有分组维度，分母为 0 的组返回 NULL。
+- **V5 Alpha 语义能力**：语义 JSON 只接受固定键和真实字段；上传文件与数据行不持久化到磁盘，语义配置本身可通过 V5.5 配置库保存到本机应用用户数据目录；未定义内容保持未知。首版只支持单指标聚合与 `SUM/SUM` 比率指标，不支持自定义公式、CASE/NULLIF、日期提取函数或跨数据集指标；比率指标必须有分组维度，分母为 0 的组返回 NULL。
 - **V5 Alpha 口径识别**：歧义检查基于本地关键词和已定义别名，不覆盖所有自然语言表达；返回的 SQL 仍须人工审核。V5 不调用模型、不启用新的外发路径，原有有限结果外发和逐步授权规则不变；真实模型准确性没有在当前阶段验证。
 - **区域语义消歧**：分组方向依赖有限的方向词表（各/每个/按/分/逐 与 统计/分组/汇总等）与已确认筛选字段集合，不是通用自然语言理解；未列入方向词的分组表述会被要求澄清而非自动分组，反过来命中方向词时也只按已定义维度业务名匹配。筛选值从不由文本或数据行生成，必须由用户明确选择或经已确认过滤条件传入；消歧只决定"是否按维度分组"，最终仍由分析契约与 AST 严格核对。
-- **Agent 语义接入**：语义绑定目前以单个已确认指标为目标口径；多指标、自定义公式和跨指标比较仍需拆成多个任务或沿用不带语义的原有 Agent 流程。歧义识别同样基于本地关键词和别名，不能证明模型理解了业务含义；口径校验只核对字段与聚合形式，不验证业务正确性。语义定义仍只在会话内存中，变化后必须重建任务。
+- **Agent 语义接入**：语义绑定目前以单个已确认指标为目标口径；多指标、自定义公式和跨指标比较仍需拆成多个任务或沿用不带语义的原有 Agent 流程。歧义识别同样基于本地关键词和别名，不能证明模型理解了业务含义；口径校验只核对字段与聚合形式，不验证业务正确性。语义定义可由 V5.5 配置库载入本机修订，但活动绑定仍在会话内存中，变化后必须重建任务。
 - **V5.2 分析契约**：契约只校验结构一致性，不核实指标数值或业务正确性。过滤首版只支持维度/日期/标识符字段的等值 `=`，不支持 `IN`/`BETWEEN`/`LIKE`/比较运算及多字段组合；零值处理只支持“比率分母为0返回NULL”一种已实现规则，其余会被拒绝且不扩大白名单。契约逐项校验在生成后与执行前各跑一次；生成阶段失败会终止任务而不是自动改 SQL 重试；契约只在会话内存中，不持久化。
 - **V5.3 评测基准**：10 个案例全部是虚构小样本，脚本化 Provider 不模拟模型理解或自然语言多样性；指标只证明当前离线管线可复现，不能称为真实模型准确率。错误/等价变体由固定 AST 变换生成，不代表任意自然改写；歧义识别与等价 SQL 判定仍受 V5 关键词规则和 SQLGlot 解析行为约束；报告中的源码指纹不追踪历史提交。
-- **V5.4 受控真实评测入口**：当前阶段只有入口实现、安全运行元数据补充与离线测试，没有真实模型验收，授权路径的评测指标为空。4 个虚构小案例不覆盖自然语言多样性；歧义与不支持案例在模型请求前被现有保护本地阻断，不测量模型对这些措辞的理解。调用上限是请求次数而非金额上限，失败也计数、不自动重试；Token 用量只记录服务商实际返回值，缺失保持缺失。真实模型结果与离线 Mock 基线分开统计，互不换算。运行元数据只记录评测启动时间、服务商类别与限长限格式的模型标识；`model_id` 是受限的非可信配置标识（取自 `LLMConfig.model` 或注入 Provider 的显式安全标识），异常或格式不符只降级为 `unavailable`，不记录 Base URL、完整端点或密钥；旧报告当时没有这些字段，不用当前配置补写，也不能追溯为修正后的真实模型成绩。
-- **未实现**：图表生成、报告导出、文件写入、Ollama 本地模型、多 Agent 协作、无限自主执行。Agent 的真实云端端到端验收尚未完成，现有截图和测试均为 Mock。发布复核仍有 1 项 Low 风险（字段名显示可能混淆安全标记）未修复，见[发布准备说明](docs/RELEASE.md)。
+- **V5.4 受控真实评测入口**：V5.5 阶段仍只有入口实现、安全运行元数据补充与离线测试，没有真实模型验收，授权路径的评测指标为空。4 个虚构小案例不覆盖自然语言多样性；歧义与不支持案例在模型请求前被现有保护本地阻断，不测量模型对这些措辞的理解。调用上限是请求次数而非金额上限，失败也计数、不自动重试；Token 用量只记录服务商实际返回值，缺失保持缺失。真实模型结果与离线 Mock 基线分开统计，互不换算。运行元数据只记录评测启动时间、服务商类别与限长限格式的模型标识；`model_id` 是受限的非可信配置标识（取自 `LLMConfig.model` 或注入 Provider 的显式安全标识），异常或格式不符只降级为 `unavailable`，不记录 Base URL、完整端点或密钥；旧报告当时没有这些字段，不用当前配置补写，也不能追溯为修正后的真实模型成绩。
+- **V5.5 本地语义配置库**：只在本机单用户应用数据目录追加修订，没有同步、共享、加密、权限隔离或云备份；显示名不是安全边界。写入按单进程追加假设（无跨进程文件锁）。结构指纹基于字段名顺序与 Pandas dtype 字符串，跨平台或跨 Pandas 版本差异会被判定为结构变化并要求重新确认（失败关闭）。导入会规范化为本地新条目 r1，不保留来源条目标识、修订号与时间戳；修订只追加，界面不提供删除或压缩，清理需在本机目录手动进行。
+- **未实现**：图表生成、报告导出、上传文件写入（V5.5 只写本机语义配置库修订）、Ollama 本地模型、多 Agent 协作、无限自主执行。Agent 的真实云端端到端验收尚未完成，现有截图和测试均为 Mock。发布复核仍有 1 项 Low 风险（字段名显示可能混淆安全标记）未修复，见[发布准备说明](docs/RELEASE.md)。
 
 ## 详细文档链接
 
@@ -203,7 +206,8 @@ V5.4 另有[受控真实模型评测入口](docs/V5_4_LIVE_MODEL_EVALUATION.md)�
 - [Agent Alpha 架构](docs/AGENT_ALPHA.md)：服务层状态机、命令幂等与限额
 - [V5.2 分析契约校验](docs/V5_2_ANALYSIS_CONTRACT.md)：不可变契约字段、生成后与执行前两次 AST 校验与离线验收
 - [V5.3 语义分析评测基准](docs/V5_3_SEMANTIC_BENCHMARK.md)：虚构案例、区域语义消歧、近似查询变异、分类分子/分母与离线回归结果
-- [V5.4 受控真实模型评测入口](docs/V5_4_LIVE_MODEL_EVALUATION.md)：双重授权、调用上限、契约前置校验、脱敏报告、安全运行元数据与当前阶段无真实验收的说明
+- [V5.4 受控真实模型评测入口](docs/V5_4_LIVE_MODEL_EVALUATION.md)：双重授权、调用上限、契约前置校验、脱敏报告、安全运行元数据与未运行真实验收的说明
+- [V5.5 本地语义配置库](docs/V5_5_SEMANTIC_CATALOG.md)：存储位置、不可变修订、结构指纹、原子写入、失效链、界面入口与已知限制
 - [SQL AST 兼容说明](docs/SQL_AST_COMPATIBILITY.md)：支持/拒绝的语法范围与已验证的加权时薪模板
 - [API 连接故障排查](docs/API_TROUBLESHOOTING.md)：DeepSeek 默认配置、错误分类与历史 Gemini 记录
 - [发布准备说明](docs/RELEASE.md)：发布范围、只读扫描与待确认操作
