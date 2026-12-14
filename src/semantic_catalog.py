@@ -280,7 +280,12 @@ class SemanticCatalog:
 
     def _read_bytes(self, path: Path) -> bytes:
         try:
-            return path.read_bytes()
+            with path.open("rb") as handle:
+                raw = handle.read(MAX_ENVELOPE_BYTES + 1)
+            if len(raw) > MAX_ENVELOPE_BYTES:
+                raise CatalogError("配置修订文件超过大小上限，拒绝加载。",
+                                   category=CATALOG_TOO_LARGE)
+            return raw
         except OSError:
             raise CatalogError("无法读取配置修订文件。", category=CATALOG_IO) from None
 
@@ -292,7 +297,11 @@ class SemanticCatalog:
         if not root.is_dir():
             raise CatalogError("配置库目录结构无效。", category=CATALOG_IO)
         entries = []
-        for entry_dir in sorted(path for path in root.iterdir() if path.is_dir()):
+        root_items = sorted(root.iterdir())
+        if any(not path.is_dir() for path in root_items):
+            raise CatalogError("配置库根目录包含无法识别的项目，拒绝加载。",
+                               category=CATALOG_FORMAT)
+        for entry_dir in root_items:
             _validate_entry_id(entry_dir.name)
             revisions = []
             for path in sorted(entry_dir.iterdir()):
