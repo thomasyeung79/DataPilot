@@ -4,7 +4,19 @@
 
 为适配本文件位于 `docs/` 目录，原文中指向 `docs/` 的相对链接已去掉 `docs/` 前缀；除此之外文字内容保持原样。最新可核实状态见 README 的「测试」章节、[V4.1 安全与稳定性维护](V4_1_SECURITY.md)、[V4.0.1 验收说明](V4_0_1_ACCEPTANCE.md)、[V5.4 受控真实模型评测入口](V5_4_LIVE_MODEL_EVALUATION.md)和[V5.3 语义分析评测基准](V5_3_SEMANTIC_BENCHMARK.md)。
 
-## V5.4 安全运行元数据（当前阶段）
+## V5.6 多指标语义分析（当前阶段记录）
+
+- 本小节为 V5.6 新增记录；下方各小节标题中的「当前阶段」是归档时的历史原文，不代表最新状态，最新可核实状态以 README 的「测试」章节为准。
+- 新增 `src/multi_metric.py`：`MetricDefinition` / `MetricSelection` 保存每个指标的聚合、单位与来源字段；`resolve_metric_selection()` 严格阻断空集合、格式错误、超 8 个指标、未定义指标、重复指标与非法聚合；`build_multi_metric_sql()` 生成共享分组/过滤的受控 SELECT，比率指标复用既有 `SUM(分子)/SUM(分母)` 子查询与 `HAVING SUM(分母) <> 0` 模板，未扩展 SQL 白名单。
+- `src/semantic_v5.py`：`detect_ambiguities` / `resolve_spec` 接受显式 `metric_names`（跳过单指标关键词歧义，保留分组、时间粒度与已确认过滤字段的消歧）；`build_plan` / `execute_plan` / `_binding` / `build_evidence` 支持指标集合与零值规则；`ControlledPlan`、`EvidenceReport` 新增各指标定义与逐项校验结果。单指标路径的绑定 payload 与 V5.5 完全一致。
+- `src/agent_semantic.py`：`AgentSemanticContext` 带 `MetricSelection`，`describe()` 与 `confirmed.metrics` 逐项列出指标定义，绑定加入 `selection.fingerprint()`；`with_choices()` 保留集合；`validate_sql_against_semantics` 用全部选中指标签名核对候选 SQL。
+- `src/analysis_contract.py`：多指标契约新增 `metric_names`、`expected_projections`、`metric_definitions`、`metric_checks`、`ratio_denominators`；SQL 生成后与执行前两次校验中逐项核对投影别名、聚合签名并集、共享分组、每一处共享过滤与每个比率分母的零值规则，新增 `CONTRACT_PROJECTION` 类别，单指标契约字段保持默认空值。
+- `src/semantic_ui.py` / `src/agent_ui.py`：新增指标多选、比率零值规则确认、每指标定义与逐项校验结果展示；指标集合与零值规则纳入上下文摘要和目标签名，修改选择后旧计划、SQL 审批、Agent 任务与分析契约失效；没有多选时原有流程可用。
+- `src/multi_metric_benchmark.py` 新增 12 个离线案例（11 个多指标案例）：4 个可回答（两个合计指标、三指标含比率、标量两指标共享过滤、单指标兼容）与 8 个阻断（缺失/重复指标、错误聚合、投影不符、错误分组、未确认过滤、零值规则未确认、口径歧义未确认）；复用 V5.3 脚本化 Provider、契约双阶段校验与隔离执行器，V5.3 的 10 个基础案例与 70 个变异记录保持不变。
+- 新增 `tests/test_multi_metric.py` 19 项、25 个子测试与 `docs/V5_6_MULTI_METRIC.md`；完整离线验收 `386 passed、0 failed、3 skipped、435 subtests passed`，3 项跳过为 2 项真实 API 测试与 1 项平台专属测试。
+- 未设置 `DATAPILOT_LIVE_API`、未调用真实 API、未运行真实评测、未读取或修改 `.env`、未改 SQL 白名单、未改写 `v5.4.0` 标签或发布内容；功能分支与 PR 未合并。详见 [V5.6 多指标语义分析](V5_6_MULTI_METRIC.md)。
+
+## V5.4 安全运行元数据（历史归档时的当前阶段原文）
 
 - 在 `src/live_model_benchmark.py` 的 `LiveBenchmarkReport` 顶层新增 `evaluated_at_utc`、`provider_label`、`model_id` 三项；只在 `is_explicitly_authorized` 通过、配置可用且真实评测启动后由 `_runtime_metadata()` 生成，`_empty_report` 中三者为 `null`，离线状态不会为了填字段调用 `config_loader` 或读取 `.env`。
 - `evaluated_at_utc` 用本地时钟生成 ISO 8601 UTC（秒精度）；`provider_label` 只按代码内已有的 `LLMConfig.is_deepseek` 映射为 `deepseek`，其余（含未知服务商）统一 `openai-compatible`，不输出完整 Base URL 或主机名；`model_id` 来自 `LLMConfig.model` 或注入 Provider 显式声明的安全标识。

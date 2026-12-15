@@ -27,6 +27,7 @@ CONTRACT_GROUP_BY = "CONTRACT_GROUP_BY"
 CONTRACT_FILTER = "CONTRACT_FILTER"
 CONTRACT_FIELD = "CONTRACT_FIELD"
 CONTRACT_NULL_RULE = "CONTRACT_NULL_RULE"
+CONTRACT_PROJECTION = "CONTRACT_PROJECTION"
 CONTRACT_UNSUPPORTED = "CONTRACT_UNSUPPORTED"
 
 _MESSAGES = {
@@ -36,6 +37,7 @@ _MESSAGES = {
     CONTRACT_FILTER: "候选 SQL 的过滤条件与用户确认的结果不一致，未执行。",
     CONTRACT_FIELD: "候选 SQL 引用了契约之外的字段，未执行。",
     CONTRACT_NULL_RULE: "候选 SQL 的零值处理与已确认契约不一致，未执行。",
+    CONTRACT_PROJECTION: "候选 SQL 的多指标投影与已确认指标集合不一致，未执行。",
     CONTRACT_UNSUPPORTED: "该契约表达式不在当前已实现能力内，未执行；未扩大 SQL 白名单。",
 }
 
@@ -100,6 +102,12 @@ class AnalysisContract:
     null_rules: tuple[str, ...]
     ratio_denominator: str | None
     summary: tuple[str, ...]
+    # V5.6 多指标：显式指标集合、逐项投影/定义/校验与多个比率分母；单指标保持默认空值。
+    metric_names: tuple[str, ...] = ()
+    expected_projections: tuple[str, ...] = ()
+    metric_definitions: tuple[str, ...] = ()
+    metric_checks: tuple[str, ...] = ()
+    ratio_denominators: tuple[str, ...] = ()
 
     def describe(self) -> tuple[str, ...]:
         return self.summary
@@ -165,20 +173,29 @@ def build_contract(context: AgentSemanticContext, *, filters=None, null_rules=No
     if not isinstance(context, AgentSemanticContext):
         raise ContractError(CONTRACT_UNSUPPORTED, item="语义上下文类型")
     config, spec, metric = context.config, context.spec, context.spec["metric"]
-    is_ratio = "numerator_field" in metric
+    selection = context.selection
 
     time_field = config.data["time_buckets"].get(spec["time_bucket"])
     groups = tuple(sorted(field for field in (spec["dimension"], time_field) if field))
     allowed = set(groups)
-    if is_ratio:
-        allowed.update((metric["numerator_field"], metric["denominator_field"]))
-        expected_aggs = (
-            ("SUM", (metric["numerator_field"],), False),
-            ("SUM", (metric["denominator_field"],), False),
-        )
+    if selection is not None:
+        # V5.6：每个已确认指标都进入聚合签名并集、字段范围与投影清单，逐项核对。
+        allowed.update(selection.source_fields())
+        expected_aggs = selection.signatures()
+        denominators = selection.denominators()
     else:
-        allowed.add(metric["field"])
-        expected_aggs = ((metric["aggregation"], (metric["field"],), False),)
+        is_ratio = "numerator_field" in metric
+        if is_ratio:
+            allowed.update((metric["numerator_field"], metric["denominator_field"]))
+            expected_aggs = (
+                ("SUM", (metric["numerator_field"],), False),
+                ("SUM", (metric["denominator_field"],), False),
+            )
+        else:
+            allowed.add(metric["field"])
+            expected_aggs = ((metric["aggregation"], (metric["field"],), False),)
+        denominators = (metric["denominator_field"],) if is_ratio else ()
+    is_ratio = bool(denominators)
 
     terms = _normalize_filters(filters, config)
     allowed.update(term.field for term in terms)
@@ -189,26 +206,43 @@ def build_contract(context: AgentSemanticContext, *, filters=None, null_rules=No
         [list(item) for item in expected_aggs], list(groups),
         [[term.field, term.op, term.value_text] for term in terms], list(rules),
     ]
+    if selection is not None:
+        fingerprint_payload += [list(selection.names), list(denominators),
+                                selection.fingerprint()]
     contract_id = hashlib.sha256(
         encode_json(fingerprint_payload).encode("utf-8")).hexdigest()
 
-    method = ("SUM(分子)/SUM(分母)" if is_ratio else f"{metric['aggregation']}(字段)")
-    summary = (
-        f"契约编号：{contract_id[:16]}",
-        f"数据集：{context.dataset_id}",
-        f"指标：{spec['metric_name']}（{metric['business_name']}，{method}，单位 {spec['unit']}）",
-        f"分组维度：{'、'.join(groups) if groups else '无（全表聚合）'}",
-        f"过滤条件：{'；'.join(term.display() for term in terms) if terms else '无'}",
-        f"NULL/零值规则：{'分母为0返回NULL' if NULL_RULE_RATIO_DENOMINATOR_ZERO in rules else '无'}",
-    )
+    if selection is not None:
+        method = "多指标联合（逐项定义）"
+        summary = (f"契约编号：{contract_id[:16]}", f"数据集：{context.dataset_id}") \
+            + selection.describe() + (
+                f"分组维度：{'、'.join(groups) if groups else '无（全表聚合）'}",
+                f"过滤条件：{'；'.join(term.display() for term in terms) if terms else '无'}",
+                f"NULL/零值规则：{'分母为0返回NULL' if NULL_RULE_RATIO_DENOMINATOR_ZERO in rules else '无'}",
+            )
+    else:
+        method = ("SUM(分子)/SUM(分母)" if is_ratio else f"{metric['aggregation']}(字段)")
+        summary = (
+            f"契约编号：{contract_id[:16]}",
+            f"数据集：{context.dataset_id}",
+            f"指标：{spec['metric_name']}（{metric['business_name']}，{method}，单位 {spec['unit']}）",
+            f"分组维度：{'、'.join(groups) if groups else '无（全表聚合）'}",
+            f"过滤条件：{'；'.join(term.display() for term in terms) if terms else '无'}",
+            f"NULL/零值规则：{'分母为0返回NULL' if NULL_RULE_RATIO_DENOMINATOR_ZERO in rules else '无'}",
+        )
     return AnalysisContract(
         contract_id=contract_id, dataset_id=context.dataset_id,
         semantic_binding=context.binding, metric_name=spec["metric_name"],
         metric_business_name=metric["business_name"], unit=spec["unit"], method=method,
         expected_aggregations=expected_aggs, expected_groups=groups,
         allowed_fields=tuple(sorted(allowed)), filters=terms, null_rules=rules,
-        ratio_denominator=metric["denominator_field"] if is_ratio else None,
-        summary=summary)
+        ratio_denominator=denominators[0] if denominators else None,
+        summary=summary,
+        metric_names=selection.names if selection is not None else (),
+        expected_projections=selection.names if selection is not None else (),
+        metric_definitions=selection.describe() if selection is not None else (),
+        metric_checks=selection.checks() if selection is not None else (),
+        ratio_denominators=denominators)
 
 
 def _alias_map(tree):
@@ -291,10 +325,10 @@ def _parse_equality(node, alias_map, out):
     return False
 
 
-def _is_zero_guard(node, denominator):
-    """识别比率分母非零保护：SUM(分母) <> 0，它是已定义规则而非用户过滤。"""
-    if denominator is None or not isinstance(node, exp.NEQ):
-        return False
+def _is_zero_guard(node, denominators):
+    """识别比率分母非零保护：SUM(分母) <> 0；返回被保护的分母字段或 None。"""
+    if not denominators or not isinstance(node, exp.NEQ):
+        return None
     left, right = node.left, node.right
     for candidate, literal in ((left, right), (right, left)):
         if not isinstance(candidate, exp.AggFunc) or not isinstance(literal, exp.Literal):
@@ -302,32 +336,48 @@ def _is_zero_guard(node, denominator):
         if candidate.sql_name().upper() != "SUM" or literal.sql(dialect="duckdb") != "0":
             continue
         fields = {column.name for column in candidate.find_all(exp.Column)}
-        if fields == {denominator}:
-            return True
-    return False
+        for denominator in denominators:
+            if fields == {denominator}:
+                return denominator
+    return None
 
 
-def _filter_terms(tree, alias_map, denominator):
-    """收集 WHERE 与 HAVING 中的过滤；零值保护单独归入 null 规则，不计入过滤。"""
+def _filter_terms(tree, alias_map, denominators, expected):
+    """收集 WHERE 与 HAVING 中的过滤；零值保护单独归入 null 规则，不计入过滤。
+
+    多指标共享过滤：每一处 WHERE/HAVING 都必须与用户确认的过滤条件完全一致，
+    任一子查询私自增删或改变过滤都直接拒绝，不靠集合去重掩盖差异。
+    """
     found = []
     for holder in list(tree.find_all(exp.Where)) + list(tree.find_all(exp.Having)):
         condition = _unwrap(holder.this)
-        if _is_zero_guard(condition, denominator):
+        if _is_zero_guard(condition, denominators) is not None:
             continue
         parsed = []
         if not _parse_equality(condition, alias_map, parsed):
             raise ContractError(CONTRACT_UNSUPPORTED, item="过滤表达式")
+        if tuple(sorted(parsed)) != tuple(sorted(expected)):
+            raise ContractError(CONTRACT_FILTER)
         found.extend(parsed)
+    if expected and not found:
+        raise ContractError(CONTRACT_FILTER)
     return tuple(found)
 
 
-def _zero_guard_count(tree, denominator):
-    count = 0
+def _guarded_denominators(tree, denominators):
+    """返回已出现非零保护的分母集合；用于逐项核对多指标零值规则。"""
+    guarded = set()
     for having in tree.find_all(exp.Having):
         for node in having.walk():
-            if _is_zero_guard(node, denominator):
-                count += 1
-    return count
+            field = _is_zero_guard(node, denominators)
+            if field is not None:
+                guarded.add(field)
+    return frozenset(guarded)
+
+
+def _projection_aliases(tree):
+    return tuple(item.alias_or_name for item in tree.expressions
+                 if isinstance(item, exp.Alias) and item.alias_or_name)
 
 
 def validate_contract(sql, frame, contract: AnalysisContract) -> ContractCheck:
@@ -343,16 +393,23 @@ def validate_contract(sql, frame, contract: AnalysisContract) -> ContractCheck:
         raise ContractError(CONTRACT_TABLE)
 
     alias_map = _alias_map(tree)
-    denominator = contract.ratio_denominator
+    denominators = contract.ratio_denominators or (
+        (contract.ratio_denominator,) if contract.ratio_denominator else ())
 
     if tuple(sorted(_aggregations(tree))) != tuple(sorted(contract.expected_aggregations)):
         raise ContractError(CONTRACT_AGGREGATION)
     # HAVING 中只允许已定义的分母非零保护所用聚合，不能夹带其他口径。
     having_aggs = _having_aggregations(tree)
-    allowed_having = ("SUM", (denominator,), False) if denominator else None
+    allowed_having = {("SUM", (denominator,), False) for denominator in denominators}
     for signature in having_aggs:
-        if signature != allowed_having:
+        if signature not in allowed_having:
             raise ContractError(CONTRACT_AGGREGATION, item="过滤内聚合口径")
+    # V5.6 多指标契约逐项核对投影：别名必须恰好对应每个已确认指标。
+    if contract.metric_names:
+        aliases = _projection_aliases(tree)
+        if (len(aliases) != len(contract.expected_projections)
+                or frozenset(aliases) != frozenset(contract.expected_projections)):
+            raise ContractError(CONTRACT_PROJECTION)
 
     actual_groups = _group_fields(tree, alias_map)
     if actual_groups != frozenset(contract.expected_groups):
@@ -365,7 +422,8 @@ def validate_contract(sql, frame, contract: AnalysisContract) -> ContractCheck:
         ))
 
     expected_filters = tuple((term.field, term.op, term.value_text) for term in contract.filters)
-    if tuple(sorted(_filter_terms(tree, alias_map, denominator))) != tuple(sorted(expected_filters)):
+    if tuple(sorted(_filter_terms(tree, alias_map, denominators, expected_filters))) \
+            != tuple(sorted(expected_filters)):
         raise ContractError(CONTRACT_FILTER)
 
     allowed = set(contract.allowed_fields) | set(alias_map)
@@ -374,18 +432,20 @@ def validate_contract(sql, frame, contract: AnalysisContract) -> ContractCheck:
         if column.name not in allowed:
             raise ContractError(CONTRACT_FIELD)
 
-    # 声明了零值规则则必须且只能出现分母非零保护；未声明则不允许该结构。
-    guards = _zero_guard_count(tree, denominator)
+    # 声明了零值规则则每个比率分母都必须且只能出现非零保护；未声明则不允许该结构。
+    guarded = _guarded_denominators(tree, denominators)
     if NULL_RULE_RATIO_DENOMINATOR_ZERO in contract.null_rules:
-        if guards < 1:
+        if guarded != frozenset(denominators):
             raise ContractError(CONTRACT_NULL_RULE, item="缺少分母非零保护")
-    elif guards:
+    elif guarded:
         raise ContractError(CONTRACT_NULL_RULE, item="未声明的零值处理")
 
     checks = (
         ("数据表", "通过"), ("指标与聚合口径", "通过"), ("分组字段", "通过"),
         ("过滤条件", "通过"), ("字段范围", "通过"), ("NULL/零值规则", "通过"),
     )
+    if contract.metric_names:
+        checks += (("多指标投影逐项核对", "通过"), ("比率零值规则逐项核对", "通过"))
     return ContractCheck(contract.contract_id, contract.dataset_id, canonical, True, checks)
 
 

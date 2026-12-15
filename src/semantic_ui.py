@@ -8,6 +8,8 @@ import hashlib
 import streamlit as st
 
 from src.ai_analysis import AIAnalysisError
+from src.multi_metric import (ZERO_RULE_RATIO_DENOMINATOR_ZERO,
+                              resolve_metric_selection)
 from src.semantic_catalog import (
     CATALOG_SCHEMA_CHANGED, MAX_LABEL_CHARS, CatalogError, SemanticCatalog,
 )
@@ -50,6 +52,13 @@ def _render_evidence(evidence):
             f"；时间粒度：{evidence.time_bucket or '未使用'}")
     st.text(f"过滤条件：{evidence.filter_text}")
     st.text(f"引用字段：{'、'.join(evidence.fields) if evidence.fields else '无'}")
+    if evidence.metrics:
+        st.write("本次指标定义（V5.6 多指标）")
+        for line in evidence.metrics:
+            st.text(line)
+        st.write("逐项校验结果")
+        for line in evidence.metric_checks:
+            st.caption(line)
     st.code(evidence.sql, language="sql")
     st.text(f"覆盖说明：{evidence.coverage}")
     st.write("本地事实（只引用实际返回的单元格）")
@@ -225,6 +234,18 @@ def render_semantic_workbench(frame, dataset_key):
 
     question = st.text_area("分析问题（本区域不做自然语言生成，只按已定义口径建 SQL）",
                             key="semantic_v5_question_" + dataset_key)
+    selected = st.multiselect(
+        "选择本次分析的指标（V5.6 多指标；不选则沿用原有单指标流程）",
+        options=list(config.metric_names()), default=[],
+        key="semantic_v56_metrics_" + dataset_key)
+    metric_names = tuple(selected) if selected else None
+    zero_rules = []
+    if metric_names and any("numerator_field" in config.data["metrics"][name]
+                            for name in metric_names):
+        st.caption("所选指标包含比率指标；零值规则必须显式确认，系统不自动假设。")
+        if st.checkbox("确认采用已定义规则：分母为0返回NULL",
+                       key="semantic_v56_zero_rule_" + dataset_key):
+            zero_rules = [ZERO_RULE_RATIO_DENOMINATOR_ZERO]
     filter_field = st.selectbox("过滤字段（可选）", ["（无）"] + list(_field_options(config)),
                                 key="semantic_v5_filter_field_" + dataset_key)
     filter_value = ""
@@ -234,9 +255,11 @@ def render_semantic_workbench(frame, dataset_key):
     filter_field = None if filter_field == "（无）" else filter_field
 
     catalog_token = st.session_state.get("semantic_v5_catalog_token_" + dataset_key, "")
+    # 指标集合与零值规则进入上下文摘要：修改选择后旧计划、SQL 审批与契约立即失效。
+    selection_sig = "、".join(metric_names or ()) + "|" + "、".join(zero_rules)
     context = _digest("|".join([dataset_key, config.json_text, config.revision_token,
                                 question.strip(), filter_field or "", filter_value.strip(),
-                                catalog_token]))[:24]
+                                catalog_token, selection_sig]))[:24]
     state = st.session_state.get("semantic_v5_state")
     if not state or state.get("context") != context:
         state = {"context": context, "choices": {}, "plan": None, "result": None,
@@ -249,7 +272,8 @@ def render_semantic_workbench(frame, dataset_key):
     # 只有用户明确选了过滤字段并填了值，才算"已确认筛选条件"；值本身不进入消歧。
     confirmed_fields = {filter_field} if filter_field and filter_value.strip() else None
     try:
-        ambiguities = detect_ambiguities(config, question, filter_fields=confirmed_fields)
+        ambiguities = detect_ambiguities(config, question, filter_fields=confirmed_fields,
+                                         metric_names=metric_names)
     except SemanticError as exc:
         st.error(str(exc))
         return
@@ -269,12 +293,19 @@ def render_semantic_workbench(frame, dataset_key):
     spec = None
     try:
         spec = resolve_spec(config, question, state["choices"],
-                            filter_fields=confirmed_fields)
+                            filter_fields=confirmed_fields, metric_names=metric_names)
     except SemanticError as exc:
         st.info(str(exc))
     if spec is not None:
         st.write("本次拟采用的口径")
-        for line in _describe_spec(spec):
+        if metric_names:
+            lines = resolve_metric_selection(config, metric_names).describe() + (
+                f"共享分组维度：{spec['dimension'] or '无（全表聚合）'}",
+                f"共享时间粒度：{spec['time_bucket'] or '未使用'}",
+            )
+        else:
+            lines = _describe_spec(spec)
+        for line in lines:
             st.text(line)
     context_confirmed = st.checkbox("我确认采用上述指标、维度、单位、聚合方式及时间粒度",
                                     disabled=spec is None,
@@ -286,7 +317,8 @@ def render_semantic_workbench(frame, dataset_key):
         try:
             state["plan"] = build_plan(frame, config, dataset_key, question, state["choices"],
                                        filter_field=filter_field, filter_value=filter_value,
-                                       confirmed=context_confirmed)
+                                       confirmed=context_confirmed, metric_names=metric_names,
+                                       zero_rules=zero_rules)
         except (SemanticError, AIAnalysisError, SQLAnalysisError) as exc:
             state["error"] = str(exc)
     if state.get("error"):
@@ -307,7 +339,7 @@ def render_semantic_workbench(frame, dataset_key):
             state["result"] = execute_plan(
                 frame, plan, dataset_id=dataset_key, config=config, question=question,
                 choices=state["choices"], filter_field=filter_field, filter_value=filter_value,
-                confirmed=execute_confirmed)
+                confirmed=execute_confirmed, metric_names=metric_names)
             state["evidence"] = build_evidence(plan, state["result"])
         except (SemanticError, AIAnalysisError, SQLAnalysisError) as exc:
             state["error"] = str(exc)
