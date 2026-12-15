@@ -254,10 +254,16 @@ def render_agent_analysis(frame, dataset_key, *, semantic_config=None):
         st.write("Agent 业务语义（来自下方业务口径工作台已载入的语义定义）")
         goal_choices_key = "agent_semantic_goal_choices_" + version
         choices = st.session_state.setdefault(goal_choices_key, {})
+        metric_selected = st.multiselect(
+            "Agent 指标集合（V5.6 多指标；不选则沿用单指标口径）",
+            options=list(semantic_config.metric_names()), default=[],
+            key="agent_semantic_metrics_" + version)
+        metric_names = tuple(metric_selected) if metric_selected else None
         pending = ()
         if goal.strip():
             try:
-                pending = detect_ambiguities(semantic_config, goal)
+                pending = detect_ambiguities(semantic_config, goal,
+                                             metric_names=metric_names)
             except SemanticError as exc:
                 st.error(str(exc))
         if pending:
@@ -270,14 +276,17 @@ def render_agent_analysis(frame, dataset_key, *, semantic_config=None):
         contract = None
         contract_options = {}
         try:
-            semantic = build_agent_semantic(semantic_config, dataset_key, goal, choices)
+            semantic = build_agent_semantic(semantic_config, dataset_key, goal, choices,
+                                            metric_names=metric_names)
             _show_semantic(semantic)
         except SemanticError as exc:
             st.info(str(exc))
         else:
             semantic_ready = True
             metric = semantic.spec["metric"]
-            if "numerator_field" in metric:
+            has_ratio = (bool(semantic.selection.denominators())
+                         if semantic.selection is not None else "numerator_field" in metric)
+            if has_ratio:
                 st.caption("比率指标零值处理：未勾选时系统不假设分母为0的返回规则；"
                            "候选 SQL 若自行加入零值保护将被契约拒绝。")
                 if st.checkbox("采用已定义规则：分母为0返回NULL",
@@ -294,7 +303,8 @@ def render_agent_analysis(frame, dataset_key, *, semantic_config=None):
                 semantic_ready = False
         # 规划前的口径选择与契约配置也属于绑定：变化后不能沿用旧计划或旧审批。
         contract_sig = contract.contract_id if contract is not None else "none"
-        goal_sig = _digest(encode_json([dataset_key, goal, choices, contract_sig]))
+        goal_sig = _digest(encode_json([dataset_key, goal, choices, contract_sig,
+                                        list(metric_names or ())]))
         if st.session_state.get("agent_semantic_goal_sig") != goal_sig:
             if st.session_state.get("agent_semantic_goal_sig") is not None \
                     and st.session_state.get("agent_task") is not None:
