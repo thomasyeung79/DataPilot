@@ -8,6 +8,9 @@ import hashlib
 import streamlit as st
 
 from src.ai_analysis import AIAnalysisError
+from src.semantic_catalog import (
+    CATALOG_SCHEMA_CHANGED, MAX_LABEL_CHARS, CatalogError, SemanticCatalog,
+)
 from src.semantic_v5 import (
     EXAMPLE_SEMANTIC_JSON, MAX_CONFIG_BYTES, SemanticError, build_evidence,
     build_plan, detect_ambiguities, execute_plan, parse_semantic_config, resolve_spec,
@@ -58,6 +61,109 @@ def _render_evidence(evidence):
         st.caption(note)
 
 
+def _render_catalog_controls(frame, dataset_key, config_text, active_slot, pending_slot,
+                             notice_slot):
+    """本地语义配置库入口；没有配置时原有粘贴/导入流程保持可用。
+
+    编辑器文本通过 pending_slot 在下一轮 widget 实例化前更新，避免在 text_area 已
+    实例化后写它的 session_state key；提示消息同理跨 rerun 保留一次。
+    """
+    with st.expander("本地语义配置库（V5.5）"):
+        st.caption("仅保存语义配置与必要元数据；存储于应用用户数据目录，"
+                   "不写入仓库示例目录或项目数据库目录。")
+        try:
+            catalog = SemanticCatalog()
+            st.caption(f"存储目录：{catalog.base_dir}")
+            entries = catalog.list_entries()
+        except CatalogError as exc:
+            st.error(str(exc))
+            return
+        choices = [(entry.entry_id, revision)
+                   for entry in entries for revision in entry.revisions]
+        if not choices:
+            st.info("配置库为空；可直接粘贴或导入业务语义 JSON，使用现有流程。")
+        label = st.text_input("配置显示名（可选，不含路径）", max_chars=MAX_LABEL_CHARS,
+                              key="semantic_catalog_label_" + dataset_key)
+        if st.button("保存为新配置", key="semantic_catalog_save_new_" + dataset_key):
+            try:
+                revision = catalog.save_new(config_text, frame, label=label)
+            except (CatalogError, SemanticError) as exc:
+                st.error(str(exc))
+            else:
+                st.session_state[notice_slot] = (f"已保存新配置 r{revision.revision}；"
+                                                 f"内容指纹 {revision.content_fingerprint[:16]}。")
+                st.rerun()
+        if choices:
+            index = st.selectbox(
+                "选择配置修订（条目 · 修订 · 时间 · 内容指纹 · 显示名）",
+                range(len(choices)),
+                format_func=lambda i: choices[i][1].display(),
+                key="semantic_catalog_choice_" + dataset_key)
+            entry_id, revision = choices[index]
+            left, middle = st.columns(2)
+            load_clicked = left.button("载入所选修订", key="semantic_catalog_load_" + dataset_key)
+            copy_clicked = middle.button("以此修订为基础保存新修订",
+                                         key="semantic_catalog_copy_" + dataset_key)
+            if load_clicked:
+                try:
+                    config, loaded = catalog.load_revision(entry_id, revision.revision, frame)
+                except CatalogError as exc:
+                    if exc.category == CATALOG_SCHEMA_CHANGED:
+                        st.warning(str(exc) + " 可将该修订内容放入编辑器，重新校验并确认后再使用。")
+                        if st.button("载入到编辑器以便重新确认",
+                                     key="semantic_catalog_to_editor_" + dataset_key):
+                            st.session_state[pending_slot] = revision.config_text
+                            st.session_state[notice_slot] = "修订内容已放入编辑器；请重新校验并确认。"
+                            st.rerun()
+                    else:
+                        st.error(str(exc))
+                else:
+                    st.session_state[pending_slot] = loaded.config_text
+                    st.session_state[active_slot] = config
+                    st.session_state["semantic_v5_catalog_token_" + dataset_key] = loaded.binding_token()
+                    st.session_state.pop("semantic_v5_state", None)
+                    st.session_state[notice_slot] = (f"已载入 r{loaded.revision}；"
+                                                     f"修订绑定 {loaded.binding_token()[:16]}。")
+                    st.rerun()
+            if copy_clicked:
+                try:
+                    created = catalog.save_revision(entry_id, config_text, frame,
+                                                    label=label or None)
+                except CatalogError as exc:
+                    st.error(str(exc))
+                else:
+                    st.session_state[notice_slot] = (f"已追加不可变新修订 r{created.revision}；"
+                                                     "旧修订未改写。")
+                    st.rerun()
+            try:
+                exported = catalog.export_revision(entry_id, revision.revision)
+            except CatalogError as exc:
+                st.error(str(exc))
+            else:
+                st.download_button(
+                    "导出所选修订（JSON）", data=exported,
+                    file_name=f"semantic-{entry_id[:8]}-r{revision.revision}.json",
+                    mime="application/json", key="semantic_catalog_export_" + dataset_key)
+        st.caption("导入会先通过现有严格校验与结构指纹核对，再保存为本地新条目；损坏或不兼容时拒绝。")
+        uploaded = st.file_uploader("导入本地语义配置修订（JSON）", type=["json"],
+                                    key="semantic_catalog_import_" + dataset_key)
+        if uploaded is not None:
+            raw = uploaded.getvalue()
+            marker = "semantic_catalog_imported_" + dataset_key
+            # 去重标记只用于避免界面重跑时重复导入，不写入任何文件。
+            signature = _digest(raw.decode("latin-1"))
+            if st.session_state.get(marker) != signature:
+                try:
+                    imported = catalog.import_revision(raw, frame)
+                except CatalogError as exc:
+                    st.error(str(exc))
+                else:
+                    st.session_state[marker] = signature
+                    st.session_state[notice_slot] = (f"已导入为新条目 r{imported.revision}；"
+                                                     "请在上方选择并显式载入。")
+                    st.rerun()
+
+
 def render_semantic_workbench(frame, dataset_key):
     """在现有分析流程之后渲染；控件键均带数据集摘要，切换文件后旧状态自动失效。"""
     st.subheader("业务口径分析（V5 Alpha）")
@@ -65,6 +171,14 @@ def render_semantic_workbench(frame, dataset_key):
 
     config_slot = "semantic_v5_config_text_" + dataset_key
     active_slot = "semantic_v5_active_" + dataset_key
+    pending_slot = "semantic_v5_pending_text_" + dataset_key
+    notice_slot = "semantic_v5_catalog_notice_" + dataset_key
+    # 所有编辑器文本更新都在 text_area 实例化之前完成；提示消息跨 rerun 只显示一次。
+    if pending_slot in st.session_state:
+        st.session_state[config_slot] = st.session_state.pop(pending_slot)
+    notice = st.session_state.pop(notice_slot, None)
+    if notice:
+        st.success(notice)
     upload = st.file_uploader("导入业务语义 JSON（可重新导入覆盖）", type=["json"],
                               key="semantic_v5_upload_" + dataset_key)
     if upload is not None and getattr(upload, "name", "").lower().endswith(".json"):
@@ -86,6 +200,8 @@ def render_semantic_workbench(frame, dataset_key):
     st.download_button("下载示例语义 JSON", data=EXAMPLE_SEMANTIC_JSON,
                        file_name="semantic_income.json", mime="application/json",
                        key="semantic_v5_download_" + dataset_key)
+    _render_catalog_controls(frame, dataset_key, config_text, active_slot,
+                             pending_slot, notice_slot)
     if st.button("校验并载入语义定义", key="semantic_v5_load_" + dataset_key):
         try:
             config = parse_semantic_config(config_text, frame)
@@ -94,6 +210,7 @@ def render_semantic_workbench(frame, dataset_key):
         else:
             st.session_state[active_slot] = config
             st.session_state.pop("semantic_v5_state", None)
+            st.session_state.pop("semantic_v5_catalog_token_" + dataset_key, None)
             st.success(f"语义定义已载入：{len(config.data['fields'])} 个字段、"
                        f"{len(config.data['metrics'])} 个指标。")
 
@@ -102,6 +219,9 @@ def render_semantic_workbench(frame, dataset_key):
         st.info("请先校验并载入语义定义。未载入时本区域不会生成 SQL 或调用模型。")
         return
     st.caption(f"当前语义定义指纹：{config.fingerprint[:16]}；配置变化会使旧口径确认与审批失效。")
+    if config.revision_token:
+        st.caption(f"配置库修订绑定：{config.revision_token[:16]}；"
+                   "切换修订后旧任务、SQL 审批与分析契约均失效。")
 
     question = st.text_area("分析问题（本区域不做自然语言生成，只按已定义口径建 SQL）",
                             key="semantic_v5_question_" + dataset_key)
@@ -113,8 +233,10 @@ def render_semantic_workbench(frame, dataset_key):
                                      key="semantic_v5_filter_value_" + dataset_key)
     filter_field = None if filter_field == "（无）" else filter_field
 
-    context = _digest("|".join([dataset_key, config.json_text, question.strip(),
-                                filter_field or "", filter_value.strip()]))[:24]
+    catalog_token = st.session_state.get("semantic_v5_catalog_token_" + dataset_key, "")
+    context = _digest("|".join([dataset_key, config.json_text, config.revision_token,
+                                question.strip(), filter_field or "", filter_value.strip(),
+                                catalog_token]))[:24]
     state = st.session_state.get("semantic_v5_state")
     if not state or state.get("context") != context:
         state = {"context": context, "choices": {}, "plan": None, "result": None,

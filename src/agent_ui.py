@@ -42,6 +42,19 @@ def _digest(value):
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
+def agent_binding_digest(dataset_key, config, semantic_config=None):
+    """Agent 绑定指纹；语义内容指纹与配置库修订令牌同时参与。
+
+    修订变化即使内容相同也会改变绑定，从而丢弃旧任务、旧 SQL 审批与旧分析契约。
+    """
+    return _digest(encode_json([
+        dataset_key, config.base_url, config.model, config.token_parameter,
+        config.json_mode, config.max_output_tokens,
+        semantic_config.fingerprint if semantic_config else "none",
+        semantic_config.revision_token if semantic_config else "none",
+    ]))
+
+
 def _show_semantic(context, *, title="本次 Agent 采用的业务口径"):
     if context is None:
         return
@@ -214,10 +227,7 @@ def render_agent_analysis(frame, dataset_key, *, semantic_config=None):
         return
     # 指纹使用配置声明字段；服务商实际 Token 参数的转换由 Provider 负责。
     # 语义定义也进入绑定：配置变化后旧计划、SQL 与审批一并失效。
-    binding = _digest(encode_json([dataset_key, config.base_url, config.model,
-                                  config.token_parameter, config.json_mode,
-                                  config.max_output_tokens,
-                                  semantic_config.fingerprint if semantic_config else "none"]))
+    binding = agent_binding_digest(dataset_key, config, semantic_config)
     if st.session_state.get("agent_binding") != binding:
         _discard_task("数据源或模型配置已更新，请重新授权 Agent 任务。")
         st.session_state["agent_binding"] = binding

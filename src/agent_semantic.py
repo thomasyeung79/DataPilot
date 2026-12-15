@@ -99,7 +99,7 @@ def build_agent_semantic(config: SemanticConfig, dataset_id: str, goal: str, cho
     if len(metadata_json.encode("utf-8")) > MAX_METADATA_BYTES:
         raise SemanticError("字段语义元数据超过 8 KB，请精简语义定义。", category="SEMANTIC_TOO_LARGE")
     binding = hashlib.sha256(encode_json([
-        dataset_id, config.json_text, goal.strip(), _choices_payload(spec["choices"]),
+        dataset_id, config.json_text, config.revision_token, goal.strip(), _choices_payload(spec["choices"]),
         spec["metric_name"], spec["dimension"], spec["time_bucket"], sorted(fields),
     ]).encode("utf-8")).hexdigest()
     return AgentSemanticContext(config, dataset_id, goal.strip(), dict(spec["choices"]),
