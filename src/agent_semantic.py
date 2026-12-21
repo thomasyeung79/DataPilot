@@ -12,6 +12,7 @@ from sqlglot import exp, parse_one
 
 from src.ai_analysis import (AIAnalysisError, SEMANTIC_PROMPT_SUFFIX,
                              encode_json, validate_proposal_sql)
+from src.multi_metric import MetricSelection, resolve_metric_selection
 from src.semantic_v5 import (Ambiguity, SemanticConfig, SemanticError,
                              confirmed_filter_fields, detect_ambiguities, resolve_spec,
                              _choices_payload)
@@ -32,11 +33,18 @@ class AgentSemanticContext:
     metadata_json: str
     # 只保存已确认的筛选字段名，不含筛选值；用于消歧并纳入绑定指纹。
     filter_fields: frozenset[str] = frozenset()
+    # V5.6 显式多指标集合；单指标为 None，行为与 V5.5 一致。
+    selection: MetricSelection | None = None
 
     def metadata(self) -> dict:
         return json.loads(self.metadata_json)
 
     def describe(self) -> tuple[str, ...]:
+        if self.selection is not None:
+            lines = list(self.selection.describe())
+            lines.append(f"分组维度：{self.spec['dimension'] or '未指定（全表聚合）'}")
+            lines.append(f"时间粒度：{self.spec['time_bucket'] or '未使用'}")
+            return tuple(lines)
         metric = self.spec["metric"]
         lines = [
             f"任务指标：{self.spec['metric_name']}（{metric['business_name']}）",
@@ -49,7 +57,7 @@ class AgentSemanticContext:
         return tuple(lines)
 
 
-def _metadata_payload(config: SemanticConfig, spec: dict) -> dict:
+def _metadata_payload(config: SemanticConfig, spec: dict, selection=None) -> dict:
     """仅包含已确认的字段语义元数据，不含行数、样本、数据行或原始文件信息。"""
     fields = [
         {"name": name, "business_name": field["business_name"], "role": field["role"],
@@ -68,7 +76,7 @@ def _metadata_payload(config: SemanticConfig, spec: dict) -> dict:
             entry["numerator_field"] = metric["numerator_field"]
             entry["denominator_field"] = metric["denominator_field"]
         metrics.append(entry)
-    return {
+    payload = {
         "fields": fields,
         "metrics": metrics,
         "time_buckets": [{"label": label, "field": field}
@@ -81,29 +89,45 @@ def _metadata_payload(config: SemanticConfig, spec: dict) -> dict:
             "time_bucket": spec["time_bucket"],
         },
     }
+    if selection is not None:
+        # 多指标时逐项外发已确认指标定义；仍不含数据行、样本或文件信息。
+        payload["confirmed"]["metrics"] = [
+            {"name": item.name, "business_name": item.business_name,
+             "aggregation": item.aggregation_sql, "unit": item.unit,
+             "meaning": item.meaning, "source_fields": list(item.source_fields),
+             "is_ratio": item.is_ratio}
+            for item in selection.definitions
+        ]
+    return payload
 
 
 def build_agent_semantic(config: SemanticConfig, dataset_id: str, goal: str, choices=None,
-                         *, filters=None) -> AgentSemanticContext:
+                         *, filters=None, metric_names=None) -> AgentSemanticContext:
     """在模型请求前解析目标歧义；未确认的口径不允许建立 Agent 语义绑定。
 
     filters 只能是用户明确选择或已确认的过滤条件；这里只提取字段名用于分组/筛选
-    消歧，不读取值、不从数据行推断、不自动选择筛选值。
+    消歧，不读取值、不从数据行推断、不自动选择筛选值。metric_names 为 V5.6 显式
+    多指标集合；修改集合必然改变 binding，使旧任务与旧审批失效。
     """
     if not isinstance(dataset_id, str) or not dataset_id:
         raise SemanticError("必须提供当前数据集标识。", category="DATASET_REQUIRED")
     fields = confirmed_filter_fields(filters)
-    spec = resolve_spec(config, goal, choices or {}, filter_fields=fields)
-    metadata_json = json.dumps(_metadata_payload(config, spec), ensure_ascii=False,
+    selection = resolve_metric_selection(config, metric_names) if metric_names is not None else None
+    spec = resolve_spec(config, goal, choices or {}, filter_fields=fields,
+                        metric_names=selection.names if selection is not None else None)
+    metadata_json = json.dumps(_metadata_payload(config, spec, selection), ensure_ascii=False,
                                sort_keys=True, separators=(",", ":"), allow_nan=False)
     if len(metadata_json.encode("utf-8")) > MAX_METADATA_BYTES:
         raise SemanticError("字段语义元数据超过 8 KB，请精简语义定义。", category="SEMANTIC_TOO_LARGE")
-    binding = hashlib.sha256(encode_json([
+    payload = [
         dataset_id, config.json_text, config.revision_token, goal.strip(), _choices_payload(spec["choices"]),
         spec["metric_name"], spec["dimension"], spec["time_bucket"], sorted(fields),
-    ]).encode("utf-8")).hexdigest()
+    ]
+    if selection is not None:
+        payload.append(selection.fingerprint())
+    binding = hashlib.sha256(encode_json(payload).encode("utf-8")).hexdigest()
     return AgentSemanticContext(config, dataset_id, goal.strip(), dict(spec["choices"]),
-                                spec, binding, metadata_json, fields)
+                                spec, binding, metadata_json, fields, selection)
 
 
 def with_choices(context: AgentSemanticContext, choices) -> AgentSemanticContext:
@@ -111,7 +135,8 @@ def with_choices(context: AgentSemanticContext, choices) -> AgentSemanticContext
     merged = dict(context.choices)
     merged.update(choices or {})
     return build_agent_semantic(context.config, context.dataset_id, context.goal, merged,
-                                filters=context.filter_fields)
+                                filters=context.filter_fields,
+                                metric_names=context.selection.names if context.selection else None)
 
 
 def step_ambiguities(context: AgentSemanticContext, question: str) -> tuple[Ambiguity, ...]:
@@ -119,7 +144,9 @@ def step_ambiguities(context: AgentSemanticContext, question: str) -> tuple[Ambi
     # 步骤问题由目标、标题和问题拼接而成，含内部换行；检测前归一化为空格。
     normalized = " ".join(str(question).split())
     try:
-        found = detect_ambiguities(context.config, normalized)
+        found = detect_ambiguities(context.config, normalized,
+                                   filter_fields=context.filter_fields,
+                                   metric_names=context.selection.names if context.selection else None)
     except SemanticError as exc:
         # 模型步骤引用了配置中没有的业务词：同样阻断，不让模型继续请求。
         return (Ambiguity("metric", str(exc), (), "metric"),)
@@ -137,8 +164,10 @@ def task_ambiguities(context: AgentSemanticContext, steps) -> tuple[Ambiguity, .
     return tuple(result)
 
 
-def _required_aggregations(spec: dict) -> tuple[tuple[str, tuple[str, ...]], ...]:
-    metric = spec["metric"]
+def _required_aggregations(context: AgentSemanticContext) -> tuple[tuple[str, tuple[str, ...]], ...]:
+    if context.selection is not None:
+        return tuple((signature[0], signature[1]) for signature in context.selection.signatures())
+    metric = context.spec["metric"]
     if "field" in metric:
         return ((metric["aggregation"], (metric["field"],)),)
     return (("SUM", (metric["numerator_field"],)), ("SUM", (metric["denominator_field"],)))
@@ -160,12 +189,13 @@ def validate_sql_against_semantics(sql: str, frame, context: AgentSemanticContex
     found = []
     for node in tree.find_all(exp.AggFunc):
         found.append((node.sql_name().upper(), tuple(column.name for column in node.find_all(exp.Column))))
-    for name, fields in _required_aggregations(context.spec):
+    required = _required_aggregations(context)
+    for name, fields in required:
         if not any(agg == name and (set(columns) == set(fields) or (agg == "COUNT" and not columns))
                    for agg, columns in found):
             raise AIAnalysisError("SQL 的聚合字段或方式与已确认指标口径不一致，未执行。",
                                   category="SQL_SEMANTIC_MISMATCH")
-    extra = {agg for agg, _ in found} - {name for name, _ in _required_aggregations(context.spec)}
+    extra = {agg for agg, _ in found} - {name for name, _ in required}
     if extra:
         raise AIAnalysisError("SQL 使用了已确认口径之外的聚合方式，未执行。",
                               category="SQL_SEMANTIC_MISMATCH")
@@ -181,7 +211,9 @@ def semantic_step_evidence(sql: str, context: AgentSemanticContext) -> dict:
     filters = tuple(dict.fromkeys(node.sql(dialect="duckdb") for node in tree.find_all(exp.Where)))
     return {"fields": fields, "filters": filters,
             "aggregation": context.spec["aggregation"], "unit": context.spec["unit"],
-            "metric": context.spec["metric_name"]}
+            "metric": context.spec["metric_name"],
+            "metrics": context.selection.describe() if context.selection is not None else (),
+            "metric_checks": context.selection.checks() if context.selection is not None else ()}
 
 
 def semantic_validator(context: AgentSemanticContext):

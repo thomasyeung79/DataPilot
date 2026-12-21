@@ -1,0 +1,44 @@
+{
+  "baseline_commit": "ecd6ae993e81ed12057f945b8be68bbba61fd9a7",
+  "history_boundary": "Local independent snapshot history only; no ancestry to original DataPilot history.",
+  "review_items": {
+    "MM-01": "Compare confirmed filters independently in every uploaded_data SELECT scope; reject missing, extra, changed or alias-redirected source filters.",
+    "MM-02": "Bind every metric alias to its own aggregation lineage and source fields; bind ratios to numerator, denominator, local nonzero HAVING and NULL-safe LEFT JOIN group keys; reject duplicate/extra outputs.",
+    "MM-03": "Pass confirmed metric selection and filter fields into step ambiguities; retain unresolved group/time blocking.",
+    "MM-04": "Preserve failing reproductions; exercise generator -> contract -> isolated executor and approved/rejected Agent steps with specific categories."
+  },
+  "red_regressions_observed": [
+    "6 failures including subtests before MM-02 fix",
+    "1 failed alias-redirected source-filter regression before final MM-01 fix"
+  ],
+  "tests": {
+    "targeted": {
+      "passed": 70,
+      "failed": 0,
+      "subtests_passed": 49
+    },
+    "full": {
+      "passed": 406,
+      "failed": 0,
+      "skipped": 3,
+      "subtests_passed": 449,
+      "elapsed_seconds": 192.8,
+      "command": "..\\DataPilot\\.venv\\Scripts\\python.exe scripts/run_offline_tests.py -q --disable-warnings -p no:cacheprovider"
+    },
+    "added_test_methods": 19,
+    "added_subtests": 12
+  },
+  "documentation_handoff": [
+    "Preserve earlier snapshot/CI results as historical; add final 406 passed / 3 skipped / 449 subtests.",
+    "Update current source fingerprints from snapshot-fingerprints.json.",
+    "Describe stricter scope-bound filters, per-metric lineage, and each ratio guard; no promise of accepting every equivalent SQL rewrite."
+  ],
+  "remaining_limits": [
+    "SQL contract accepts only controlled basic aggregation/ratio structures; some mathematically equivalent rewrites may be rejected.",
+    "Original missing Git parent object remains unresolved; no PR/CI update for unpushed local snapshot.",
+    "Only MM-01 through MM-04 supplied in this chat are addressed; other independent findings require their own reproduction."
+  ],
+  "real_api_called": false,
+  "original_repository_modified": false,
+  "readme_or_docs_modified_this_fix": false
+}

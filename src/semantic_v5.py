@@ -14,6 +14,8 @@ from sqlglot import exp
 
 from src.ai_analysis import encode_json, validate_proposal_sql
 from src.agent_report import local_summary
+from src.multi_metric import (METRIC_SELECTION_CONFLICT, build_multi_metric_sql,
+                              resolve_metric_selection, shared_groups)
 from src.sql_analysis import QueryResult, quote_identifier, run_query
 
 
@@ -88,6 +90,10 @@ class ControlledPlan:
     fields: tuple[str, ...]
     choices: dict
     revision_token: str = ""
+    # V5.6 多指标：显式指标集合与各指标定义/逐项校验结果；单指标保持为空。
+    metric_names: tuple[str, ...] = ()
+    metrics: tuple[str, ...] = ()
+    metric_checks: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -108,6 +114,8 @@ class EvidenceReport:
     coverage: str
     facts: tuple[str, ...]
     notes: tuple[str, ...]
+    metrics: tuple[str, ...] = ()
+    metric_checks: tuple[str, ...] = ()
 
 
 EXAMPLE_SEMANTIC_JSON = '''{
@@ -120,6 +128,7 @@ EXAMPLE_SEMANTIC_JSON = '''{
   },
   "metrics": {
     "total_income": {"business_name": "总收入", "field": "income", "aggregation": "SUM", "unit": "元", "meaning": "收入合计"},
+    "total_hours": {"business_name": "总工时", "field": "hours", "aggregation": "SUM", "unit": "小时", "meaning": "工时合计"},
     "avg_income": {"business_name": "平均收入", "field": "income", "aggregation": "AVG", "unit": "元", "meaning": "逐行收入平均值"},
     "weighted_hourly": {"business_name": "加权时薪", "numerator_field": "income", "denominator_field": "hours", "aggregation": "SUM", "unit": "元/小时", "meaning": "收入合计除以工时合计；分母为0的组返回NULL"}
   },
@@ -365,19 +374,23 @@ def _is_ratio(entry):
 
 
 def detect_ambiguities(config: SemanticConfig, question: str, *,
-                       filter_fields=None) -> tuple[Ambiguity, ...]:
-    """只基于用户定义与已确认筛选字段做本地歧义检查；不推断筛选值或分组方向。"""
+                       filter_fields=None, metric_names=None) -> tuple[Ambiguity, ...]:
+    """只基于用户定义与已确认筛选字段做本地歧义检查；不推断筛选值或分组方向。
+
+    V5.6：显式 metric_names 覆盖指标与聚合关键词歧义（口径由选择集合定义），
+    但分组、时间粒度、已确认过滤字段等共享口径歧义仍需逐一确认。
+    """
     _require_text(question, "分析问题", maximum=MAX_QUESTION_CHARS)
-    candidates = _metric_candidates(config, question)
+    candidates = tuple(metric_names) if metric_names is not None else _metric_candidates(config, question)
     if not candidates:
         raise SemanticError("问题未匹配到任何已定义指标；请先在语义配置中补充指标，或改写问题。",
                             category="METRIC_UNDEFINED")
     result = []
-    if len(candidates) > 1:
+    if metric_names is None and len(candidates) > 1:
         result.append(Ambiguity("metric", "问题中的业务词对应多个已定义指标，请选择本次使用的指标。",
                                 tuple("metric:" + name for name in candidates), "metric"))
 
-    if len(candidates) == 1:
+    if metric_names is None and len(candidates) == 1:
         name = candidates[0]
         entry = config.data["metrics"][name]
         prompt = None
@@ -440,9 +453,11 @@ def _choices_payload(choices):
     return tuple(sorted((str(key), str(value)) for key, value in choices.items()))
 
 
-def resolve_spec(config: SemanticConfig, question: str, choices, *, filter_fields=None):
+def resolve_spec(config: SemanticConfig, question: str, choices, *, filter_fields=None,
+                 metric_names=None):
     """返回本次采用的指标、维度、单位、聚合与时间粒度，不生成 SQL。"""
-    ambiguities = detect_ambiguities(config, question, filter_fields=filter_fields)
+    ambiguities = detect_ambiguities(config, question, filter_fields=filter_fields,
+                                     metric_names=metric_names)
     payload = _choices_payload(choices)
     normalized = dict(payload)
     dimension_fields = _dimension_fields(config)
@@ -459,9 +474,16 @@ def resolve_spec(config: SemanticConfig, question: str, choices, *, filter_field
         if selected not in ambiguity.options:
             raise SemanticError("仍有关键口径未确认，不能生成可执行 SQL。", category="AMBIGUITY_UNRESOLVED")
 
-    candidates = _metric_candidates(config, question)
-    metric_name = normalized.get("metric", "").removeprefix("metric:") or (
-        candidates[0] if len(candidates) == 1 else "")
+    candidates = tuple(metric_names) if metric_names is not None else _metric_candidates(config, question)
+    if metric_names is not None:
+        selected = normalized.get("metric", "").removeprefix("metric:")
+        if selected and selected != metric_names[0]:
+            raise SemanticError("显式指标集合与单指标口径选择冲突，请重新确认。",
+                                category=METRIC_SELECTION_CONFLICT)
+        metric_name = metric_names[0]
+    else:
+        metric_name = normalized.get("metric", "").removeprefix("metric:") or (
+            candidates[0] if len(candidates) == 1 else "")
     if metric_name not in config.data["metrics"]:
         raise SemanticError("本次指标尚未确定，不能生成可执行 SQL。", category="AMBIGUITY_UNRESOLVED")
 
@@ -486,27 +508,35 @@ def resolve_spec(config: SemanticConfig, question: str, choices, *, filter_field
                             category="SEMANTIC_MISMATCH")
 
     metric = config.data["metrics"][metric_name]
-    if _contains(question, _WEIGHTED_WORDS) and not _is_ratio(metric):
-        raise SemanticError("问题提到加权口径，但所选指标不是已定义的比率指标，请重新选择。",
-                            category="SEMANTIC_MISMATCH")
-    if _contains(question, _AVG_WORDS) and not (_is_ratio(metric) or metric["aggregation"] == "AVG"):
-        raise SemanticError("问题提到平均值，但所选指标不是已定义的平均值或加权指标，请重新选择。",
-                            category="SEMANTIC_MISMATCH")
-    if _contains(question, _TOTAL_WORDS) and (_is_ratio(metric) or metric["aggregation"] == "AVG"):
-        raise SemanticError("问题提到合计口径，但所选指标不是合计指标，请重新选择。",
-                            category="SEMANTIC_MISMATCH")
-    if _is_ratio(metric) and not dimension:
-        raise SemanticError("比率指标必须先选择分组维度，不能生成无条件 SQL。", category="DIMENSION_REQUIRED")
-    if _is_ratio(metric):
+    if metric_names is None:
+        if _contains(question, _WEIGHTED_WORDS) and not _is_ratio(metric):
+            raise SemanticError("问题提到加权口径，但所选指标不是已定义的比率指标，请重新选择。",
+                                category="SEMANTIC_MISMATCH")
+        if _contains(question, _AVG_WORDS) and not (_is_ratio(metric) or metric["aggregation"] == "AVG"):
+            raise SemanticError("问题提到平均值，但所选指标不是已定义的平均值或加权指标，请重新选择。",
+                                category="SEMANTIC_MISMATCH")
+        if _contains(question, _TOTAL_WORDS) and (_is_ratio(metric) or metric["aggregation"] == "AVG"):
+            raise SemanticError("问题提到合计口径，但所选指标不是合计指标，请重新选择。",
+                                category="SEMANTIC_MISMATCH")
+    if any(_is_ratio(config.data["metrics"][name]) for name in candidates) and not dimension:
+        raise SemanticError("比率指标必须先选择分组维度，不能生成无条件 SQL。",
+                            category="DIMENSION_REQUIRED")
+    if metric_names is not None:
+        aggregation = f"多指标联合口径（{len(candidates)} 项，逐项定义见指标集合）"
+        unit = "、".join(dict.fromkeys(
+            config.data["metrics"][name]["unit"] or "未声明" for name in candidates))
+    elif _is_ratio(metric):
         aggregation = (f"SUM({quote_identifier(metric['numerator_field'])}) / "
                        f"SUM({quote_identifier(metric['denominator_field'])})"
                        "（分母为0的组返回 NULL）")
+        unit = metric["unit"] or "未声明"
     else:
         aggregation = f"{metric['aggregation']}({quote_identifier(metric['field'])})"
+        unit = metric["unit"] or "未声明"
     return {"metric_name": metric_name, "metric": metric, "dimension": dimension,
             "time_bucket": time_bucket, "aggregation": aggregation,
-            "unit": metric["unit"] or "未声明", "choices": normalized,
-            "ambiguities": ambiguities}
+            "unit": unit, "choices": normalized, "ambiguities": ambiguities,
+            "metric_names": candidates if metric_names is not None else ()}
 
 
 def _literal(value):
@@ -553,46 +583,67 @@ def _build_sql(config: SemanticConfig, spec, filter_field, filter_value):
             + f" FROM ({left}) AS t LEFT JOIN ({right}) AS d ON " + " AND ".join(conditions))
 
 
-def _binding(dataset_id, config: SemanticConfig, question, choices, filter_field, filter_value, sql):
+def _binding(dataset_id, config: SemanticConfig, question, choices, filter_field, filter_value, sql,
+             *, metric_names=()):
     payload = [dataset_id, config.json_text, config.revision_token, question.strip(),
-               _choices_payload(choices), filter_field, filter_value, sql]
+               _choices_payload(choices), filter_field, filter_value]
+    # V5.6：多指标选择集合进入绑定；单指标路径的 payload 与 V5.5 完全一致。
+    if metric_names:
+        payload.append([str(name) for name in metric_names])
+    payload.append(sql)
     # encode_json 拒绝 NaN，且所有值均为本模块校验过的文本或结构。
     return hashlib.sha256(encode_json(payload).encode("utf-8")).hexdigest()
 
 
 def build_plan(frame, config: SemanticConfig, dataset_id: str, question: str, choices=None,
-               *, filter_field=None, filter_value=None, confirmed=False) -> ControlledPlan:
+               *, filter_field=None, filter_value=None, confirmed=False,
+               metric_names=None, zero_rules=None) -> ControlledPlan:
     """生成受控 SQL 草案；未确认口径或未通过上述校验时不产生可执行 SQL。"""
     if confirmed is not True:
         raise SemanticError("请先确认本次口径定义与选择。", category="CONFIRMATION_REQUIRED")
     if not isinstance(dataset_id, str) or not dataset_id:
         raise SemanticError("必须提供当前数据集标识。", category="DATASET_REQUIRED")
     spec = resolve_spec(config, question, choices or {},
-                        filter_fields=({filter_field} if filter_field is not None else None))
+                        filter_fields=({filter_field} if filter_field is not None else None),
+                        metric_names=metric_names)
     if filter_field is not None:
         if filter_field not in config.data["fields"]:
             raise SemanticError("过滤字段不在语义定义中。", category="FIELD_MISMATCH")
         if config.data["fields"][filter_field]["role"] == "metric":
             raise SemanticError("首版过滤条件只能使用维度、日期或标识符字段。", category="FIELD_MISMATCH")
         filter_value = _require_text(filter_value, "过滤值", maximum=MAX_FILTER_CHARS)
-    sql = validate_proposal_sql(_build_sql(config, spec, filter_field, filter_value), frame)
+    selection = resolve_metric_selection(config, metric_names) if metric_names is not None else None
+    if selection is not None:
+        draft = build_multi_metric_sql(config, spec, selection, filter_field=filter_field,
+                                       filter_value=filter_value, zero_rules=zero_rules)
+    else:
+        draft = _build_sql(config, spec, filter_field, filter_value)
+    sql = validate_proposal_sql(draft, frame)
     time_field = config.data["time_buckets"].get(spec["time_bucket"])
-    fields = [item for item in (spec["dimension"], time_field) if item]
-    metric = spec["metric"]
-    fields.extend([metric.get("field"), metric.get("numerator_field"), metric.get("denominator_field")])
+    fields = list(shared_groups(config, spec))
+    if selection is not None:
+        fields.extend(selection.source_fields())
+    else:
+        metric = spec["metric"]
+        fields.extend([metric.get("field"), metric.get("numerator_field"), metric.get("denominator_field")])
     return ControlledPlan(
         plan_id=uuid.uuid4().hex, dataset_id=dataset_id,
-        binding=_binding(dataset_id, config, question, spec["choices"], filter_field, filter_value, sql),
+        binding=_binding(dataset_id, config, question, spec["choices"], filter_field, filter_value, sql,
+                         metric_names=selection.names if selection is not None else ()),
         question=question.strip(), config_fingerprint=config.fingerprint, sql=sql,
         metric_name=spec["metric_name"], aggregation=spec["aggregation"], unit=spec["unit"],
         dimension=spec["dimension"], time_bucket=spec["time_bucket"], time_field=time_field,
         filter_field=filter_field, filter_value=filter_value,
         fields=tuple(dict.fromkeys(str(field) for field in fields if field)),
-        choices=spec["choices"], revision_token=config.revision_token)
+        choices=spec["choices"], revision_token=config.revision_token,
+        metric_names=selection.names if selection is not None else (),
+        metrics=selection.describe() if selection is not None else (),
+        metric_checks=selection.checks() if selection is not None else ())
 
 
 def execute_plan(frame, plan: ControlledPlan, *, dataset_id, config: SemanticConfig, question,
-                 choices, filter_field=None, filter_value=None, confirmed=False) -> QueryResult:
+                 choices, filter_field=None, filter_value=None, confirmed=False,
+                 metric_names=None) -> QueryResult:
     """执行前重新核对绑定；任一内容变化即拒绝，SQL 仍走原有隔离执行器。"""
     if confirmed is not True:
         raise SemanticError("请先确认在当前数据集执行这条 SQL。", category="CONFIRMATION_REQUIRED")
@@ -601,7 +652,12 @@ def execute_plan(frame, plan: ControlledPlan, *, dataset_id, config: SemanticCon
             or config.revision_token != plan.revision_token):
         raise SemanticError("数据集、问题或语义配置已变化，旧口径确认和审批已失效，请重新生成计划。",
                             category="BINDING_INVALID")
-    expected = _binding(dataset_id, config, question, choices, filter_field, filter_value, plan.sql)
+    names = tuple(metric_names or ())
+    if names != plan.metric_names:
+        raise SemanticError("指标集合已变化，旧计划与 SQL 审批已失效，请重新生成计划。",
+                            category="BINDING_INVALID")
+    expected = _binding(dataset_id, config, question, choices, filter_field, filter_value, plan.sql,
+                        metric_names=names)
     if expected != plan.binding:
         raise SemanticError("口径选择或过滤条件已变化，旧计划审批已失效，请重新生成计划。",
                             category="BINDING_INVALID")
@@ -634,4 +690,5 @@ def build_evidence(plan: ControlledPlan, result: QueryResult) -> EvidenceReport:
         time_bucket=plan.time_bucket, filter_text=filter_text, fields=plan.fields,
         returned_rows=rows, displayed_rows=covered_rows, truncated=result.truncated,
         partial=summary.partial or result.truncated, coverage=coverage,
-        facts=summary.facts, notes=tuple(notes))
+        facts=summary.facts, notes=tuple(notes),
+        metrics=plan.metrics, metric_checks=plan.metric_checks)
