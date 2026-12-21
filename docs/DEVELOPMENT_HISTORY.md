@@ -4,6 +4,32 @@
 
 为适配本文件位于 `docs/` 目录，原文中指向 `docs/` 的相对链接已去掉 `docs/` 前缀；除此之外文字内容保持原样。最新可核实状态见 README 的「测试」章节、[V4.1 安全与稳定性维护](V4_1_SECURITY.md)、[V4.0.1 验收说明](V4_0_1_ACCEPTANCE.md)、[V5.4 受控真实模型评测入口](V5_4_LIVE_MODEL_EVALUATION.md)和[V5.3 语义分析评测基准](V5_3_SEMANTIC_BENCHMARK.md)。
 
+## V5.6 快照单指标输出绑定修复文档核对（本轮文档轮）
+
+- 基线 `76011a33329725382ecfff877cae58fd6d6ff308`（`codex/v5.6-snapshot-total-hours`，父提交 `ed8961973977beb5b24bd1408bd2fc6368a07693`），独立源码快照、不继承原 Git 历史；本轮只改 `README.md` 与 `docs/`，未改源码、测试、依赖或工作流。
+- 按提交内 `src/analysis_contract.py` 差异与新增 `tests/test_single_metric_binding.py`（8 项）补充四项能力说明：`validate_contract()` 无 `metric_names` 时调用 `_check_single_metric_output()`，要求恰好一个真实指标表达式并用临时 `metric_bindings` 复用 `_check_metric_bindings()` 绑定聚合/比率来源字段；诱饵聚合、别名挂错列与重复输出名以 `CONTRACT_PROJECTION` 拒绝，非恒等算术包装以 `CONTRACT_AGGREGATION` 拒绝；单比率契约保留旧的纯等值 `LEFT JOIN` 分组键，多指标 null-safe JOIN 规则不变；本轮不限定多指标投影顺序，只要别名仍绑定自身表达式即可重排（`test_multi_metric_reordered_outputs_keep_bindings` 覆盖），这与 `MetricSelection` 有序、顺序变化即使绑定指纹与契约编号失效不冲突；单指标重命名、无别名输出与乘以 1 的等价变异仍兼容。合成反例在真实白名单与隔离执行器下期望 400、错误结果 0，严重性 Medium（业务结果完整性）。SQL 白名单、人工审批、双阶段契约校验与隔离执行未改。
+- 两套源码指纹在快照内实算核对一致：V5.3 语义基准 `semantic` 由 `2dde0406…` 变为 `dd39ce7b…`，V5.6 多指标基准 `multi_metric` 由 `7afed8cc…` 变为 `efbd8545…`；默认配置指纹 `4ada0e2e…` 未变。完整 SHA、计算范围与历史边界见[V5.6 独立源码快照集成记录](V5_6_SNAPSHOT_INTEGRATION.md)。指纹是代码字节版本标记，不代表模型准确率。
+- 测试数字区分：本轮**本地**完整入口 `414 passed、0 failed、3 skipped、449 subtests passed`（交付记录 201.93s；本轮文档核对复跑 365.97s，计数一致、耗时不同），定向 `84 passed、96 subtests passed`，**尚无远程 CI**；PR #4 的 Linux CI `386 passed、3 skipped、435 subtests passed` 是原核心提交的历史 CI，快照集成轮 `387 passed、3 skipped、437 subtests passed` 与上一轮 `406 passed、0 failed、3 skipped、449 subtests passed` 均为本地历史值，不替代本轮。3 项跳过仍为 2 项真实 API 测试与 1 项平台专属测试。
+- 剩余限制：保守的单指标校验可能拒绝不受支持的等价算术重写；原 Git 缺失父对象未恢复，浏览器端逐步 UI 验收与截图、V5.4 真实评测路径仍待验证。未推送、未合并、未打标签、未发布、未调用真实 API、未读取 `.env`；完成后暂停，等待 Codex 统一集成。
+
+## V5.6 快照 MM-01~04 修复文档核对（上一轮文档轮）
+
+- 基线 `eef2695255f003e48ab6bf418d9be2816fd52da2`（`codex/v5.6-snapshot-total-hours`，父提交 `ecd6ae993e81ed12057f945b8be68bbba61fd9a7`），独立源码快照、不继承原 Git 历史；该轮只改 `README.md` 与 `docs/`，未改源码、测试、依赖或工作流。
+- 按 MM-01~04 修复代码与 `tests/test_multi_metric_review.py`（18 项、12 个子测试）、`tests/test_multi_metric.py` 新增 1 项回归，核对四处能力说明：共享过滤按每个直接读取 `uploaded_data` 的 `SELECT` 作用域独立比对（拒绝别名重定向与增删改值）；`metric_bindings` 与 `_metric_lineage()` / `_check_metric_bindings()` 逐指标绑定聚合表达式与来源字段、分子/分母、分母侧局部 `HAVING` 与 null-safe `LEFT JOIN` 分组键（拒绝重复/额外投影、交换表达式）；零值保护收紧为单列 `SUM` 且逐分母独立、互不顶替；`step_ambiguities()` 接收已确认指标集合与过滤字段，已确认过滤维度不再误报歧义，分组/时间粒度阻断保留。SQL 白名单、人工审批、双阶段契约校验与隔离执行未改。
+- 两套源码指纹在快照内实算核对一致：V5.3 语义基准 `semantic` 由 `ea872fda…` 变为 `2dde0406…`，V5.6 多指标基准 `multi_metric` 由 `ca468f79…` 变为 `7afed8cc…`；完整 SHA、计算范围与历史边界见[V5.6 独立源码快照集成记录](V5_6_SNAPSHOT_INTEGRATION.md)。指纹是代码字节版本标记，不代表模型准确率。
+- 测试数字区分：该轮**本地**完整入口 `406 passed、0 failed、3 skipped、449 subtests passed`（文档核对复跑 341.49s；修复交付记录 192.8s，计数一致、耗时不同），定向 `70 passed、49 subtests passed`，**无新增 CI**；PR #4 的 Linux CI `386 passed、3 skipped、435 subtests passed` 是原核心提交的历史 CI，快照集成轮 `387 passed、3 skipped、437 subtests passed` 是本地历史值，均不替代后续轮次。3 项跳过仍为 2 项真实 API 测试与 1 项平台专属测试。
+- 剩余限制：契约只接受受控的基础聚合/比率结构，部分数学等价 SQL 改写会被拒绝；原 Git 缺失父对象未恢复，浏览器端逐步 UI 验收与截图、V5.4 真实评测路径仍待验证。未推送、未合并、未打标签、未发布、未调用真实 API、未读取 `.env`；完成后暂停，等待 Codex 统一集成。
+
+## V5.6 文档与演示完善（文档轮）
+
+- 基线 `a6086b442a87b202939ea18f59278c5a5fb72830`（`feature/v5.6-multi-metric`，PR #4，CI 已通过）；在独立 Git worktree 的文档分支上完成，只修改 `README.md` 与 `docs/`，未改源码、测试、依赖或工作流。
+- 新增 [V5.6 多指标分析演示与说明](V5_6_MULTI_METRIC_ANALYSIS.md)：用虚构的 `examples/demo_income.csv` 演示「总收入、总工时、每小时收入」，说明指标多选与定义保留、共享分组/过滤、比率零值规则、契约双阶段校验、审批失效、结果证据，以及最多 8 指标、单数据集、投影别名、会话内存等实际限制；并列出待验证项。
+- 核对 README、[V5.6 多指标语义分析](V5_6_MULTI_METRIC.md)与本文件与源码的一致性：修正架构段残留的「V5.5 阶段仍未运行该入口的真实路径」为 V5.6 阶段；补齐 Linux CI 结果。已正确的内容保留，未做重写。
+- 测试数字核对：Windows 本地完整入口 `386 passed、3 skipped、435 subtests passed`（340.95s）；Linux CI（PR #4 `offline-tests`，`ubuntu-latest` / Python 3.12，run `49484769179`）`386 passed、3 skipped、435 subtests passed`（115.33s，`pass`）。计数一致、耗时不同；3 项跳过为 2 项真实 API 测试与 1 项平台专属测试。基准 12 案例（11 个多指标）、新增测试 19 项 25 子测试，既有 367 项全通过。
+- Markdown 相对链接检查：修改前 README 与 `docs/*.md` 共 14 个文件、62 条相对链接，断链 0；新增演示文档并补充链接后为 15 个文件、71 条相对链接，断链 0。
+- 本地 Git 历史有缺失对象（`1aecb69` 的父链）：按规则先尝试 `git fetch origin main`，被代理 `CONNECT 502` 阻断；尝试用 GitHub API 的签名 payload 精确复刻该提交对象亦未命中，未重置其他工作树、未改写历史。文档 worktree 的 HEAD 与 tree 完整，不影响文档提交。
+- **待 Codex 确认**：`examples/semantic_income.json` 与 `src/semantic_v5.py` 的 `EXAMPLE_SEMANTIC_JSON` 未定义 `total_hours`，直接用仓库示例选择三指标会触发 `METRIC_SELECTION_UNDEFINED`；该轮只在文档中提供演示用语义片段，是否补进仓库示例由 Codex 决定。浏览器端手工 UI 验收与截图、V5.4 真实评测路径仍待验证；文档分支未推送、未合并、未打标签、未发布。
+
 ## V5.6 多指标语义分析（当前阶段记录）
 
 - 本小节为 V5.6 新增记录；下方各小节标题中的「当前阶段」是归档时的历史原文，不代表最新状态，最新可核实状态以 README 的「测试」章节为准。

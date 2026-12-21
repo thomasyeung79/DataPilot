@@ -1,0 +1,67 @@
+{
+  "baseline_commit": "ed8961973977beb5b24bd1408bd2fc6368a07693",
+  "scope": "Single-metric output alias/expression binding only; multi-metric projection order remains unrestricted when bindings are correct.",
+  "reproduced": true,
+  "severity_recommendation": "Medium: business result integrity, not sandbox escape or data exfiltration.",
+  "synthetic_reproducer_sql": "SELECT location, SUM(income) AS discarded, 0 AS total_income FROM uploaded_data GROUP BY location",
+  "second_reproducer_sql": "SELECT location, SUM(income)*0 AS total_income FROM uploaded_data GROUP BY location",
+  "evidence": {
+    "pre_fix_contract_accepted": true,
+    "executor_synthetic_expected_total": 400,
+    "executor_synthetic_wrong_total": 0,
+    "method": "Pre-fix contract acceptance reproduced separately; identical synthetic SQL execution verified using real whitelist and isolated executor."
+  },
+  "fix": "Require exactly one metric output plus expected groups; trace that expression to declared aggregation/ratio fields; reject misleading metric aliases, duplicate result names and non-identity arithmetic.",
+  "compatibility": [
+    "Single renamed/unnamed outputs and existing multiply-by-one variants remain accepted.",
+    "Legacy single-ratio equality JOIN behavior retained; multi-metric NULL-safe JOIN rules unchanged.",
+    "Multi-metric projections may be reordered if aliases retain the right expressions."
+  ],
+  "tests": {
+    "targeted_passed": 84,
+    "targeted_subtests_passed": 96,
+    "full_passed": 414,
+    "full_failed": 0,
+    "full_skipped": 3,
+    "full_subtests_passed": 449,
+    "full_elapsed_seconds": 201.93,
+    "full_command": "..\\DataPilot\\.venv\\Scripts\\python.exe scripts/run_offline_tests.py -q --disable-warnings -p no:cacheprovider"
+  },
+  "fingerprints": {
+    "semantic": {
+      "before": "2775b5ef423a2bf6ab422158d1abb62bf055277f8127a3b67bcbe6f441342e94",
+      "after": "dd39ce7b33ef929c9997c7ccf124e4afcabdd3dac91b474b45c1c448126b6da4"
+    },
+    "multi_metric": {
+      "before": "11830ae08d10eacbd660a0e5f9614734577a8ad2cada393821ad4b72997765e7",
+      "after": "efbd8545ee2d807d3d2c053b293e4c91244fff0e31d0e7808dc69befe3b6b514"
+    },
+    "example_config": "4ada0e2e19781d35e8bdb6976d1a9e270dc7dc3dec1b0ce7db08b1dda32e2513",
+    "review_fix_baseline": {
+      "commit": "ecd6ae993e81ed12057f945b8be68bbba61fd9a7",
+      "semantic": "ea872fda58a696f7077efb15f4bcab19d00b041a8504c4253628b0b45b028076",
+      "multi_metric": "ca468f79a1946e653227cc3b56e4eab26294b0251dc31217a99cbe6a281e02c6"
+    },
+    "single_metric_binding_baseline": {
+      "commit": "ed8961973977beb5b24bd1408bd2fc6368a07693",
+      "semantic": "2dde040657f81968a41c9ae0cdf63a5b9b9943b568487507e58a226c0a4995b3",
+      "multi_metric": "7afed8ccb4c1c9a65b9d6658813394e02f0297de3dc81130239690b02bb8293b"
+    }
+  },
+  "untouched_boundaries": [
+    "SQL AST whitelist",
+    "manual approval",
+    "isolated executor and resource limits",
+    "model budgets",
+    "original repository and documentation branch"
+  ],
+  "preserved_unstaged_change": "tests/test_multi_metric_review.py has line-ending-only difference; normalized content identical; intentionally excluded from this commit.",
+  "remaining_limits": [
+    "Conservative single-metric validation may reject unsupported equivalent arithmetic rewrites.",
+    "Original Git history remains unrecovered; this commit belongs only to independent snapshot history.",
+    "No new remote CI or real-model API acceptance."
+  ],
+  "real_api_called": false,
+  "pushed": false,
+  "merged": false
+}

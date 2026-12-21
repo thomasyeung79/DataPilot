@@ -1,6 +1,8 @@
 """V5.6 多指标语义分析的离线回归测试：不调用模型、不读取 .env、不启用真实 API。"""
 
 import inspect
+import json
+from pathlib import Path
 import unittest
 from unittest.mock import patch
 
@@ -106,6 +108,38 @@ class MultiMetricSelectionTests(MultiMetricTestBase):
 
 
 class MultiMetricPlanTests(MultiMetricTestBase):
+    def test_default_examples_three_metrics_end_to_end(self):
+        example = (Path(__file__).resolve().parents[1] / "examples/semantic_income.json").read_text(encoding="utf-8")
+        self.assertEqual(json.loads(example), json.loads(EXAMPLE_SEMANTIC_JSON))
+        names = ("total_income", "total_hours", "weighted_hourly")
+        for text in (example, EXAMPLE_SEMANTIC_JSON):
+            with self.subTest(source="file" if text == example else "builtin"):
+                config = parse_semantic_config(text, DEMO)
+                selection = resolve_metric_selection(config, names)
+                self.assertEqual(selection.definitions[1].unit, "小时")
+                context = build_agent_semantic(config, "demo", QUESTION, DIMENSION, metric_names=names)
+                contract = build_contract(context, null_rules=(ZERO,))
+                plan = build_plan(DEMO, config, "demo", QUESTION, DIMENSION,
+                                  confirmed=True, metric_names=names, zero_rules=(ZERO,))
+                self.assertTrue(validate_contract(plan.sql, DEMO, contract).passed)
+                kwargs = dict(dataset_id="demo", config=config, question=QUESTION, choices=DIMENSION)
+                with patch("src.semantic_v5.run_query") as executor:
+                    for changed in (names[:2], tuple(reversed(names))):
+                        with self.assertRaises(SemanticError):
+                            execute_plan(DEMO, plan, confirmed=True, metric_names=changed, **kwargs)
+                    with self.assertRaises(SemanticError):
+                        execute_plan(DEMO, plan, confirmed=False, metric_names=names, **kwargs)
+                    executor.assert_not_called()
+                result = execute_plan(DEMO, plan, confirmed=True, metric_names=names, **kwargs)
+                self.assertTrue(validate_contract(plan.sql, DEMO, contract).passed)
+                rows = result.data.set_index("location")
+                self.assertEqual(set(rows.index), {"A", "B", "C", "D"})
+                self.assertEqual(rows["total_income"].to_dict(), {"A": 400, "B": 400, "C": 90, "D": 0})
+                self.assertEqual(rows["total_hours"].to_dict(), {"A": 12, "B": 10, "C": 0, "D": 0})
+                self.assertAlmostEqual(rows.loc["A", "weighted_hourly"], 400 / 12)
+                self.assertEqual(rows.loc["B", "weighted_hourly"], 40)
+                self.assertTrue(rows.loc[["C", "D"], "weighted_hourly"].isna().all())
+
     def test_multi_metric_correct_match_and_evidence(self):
         plan = self.plan(names=NAMES, zero_rules=(ZERO,))
         self.assertEqual(plan.metric_names, NAMES)
@@ -174,6 +208,16 @@ class MultiMetricPlanTests(MultiMetricTestBase):
 
 
 class MultiMetricContractTests(MultiMetricTestBase):
+    def test_missing_denominator_filter(self):
+        where = ' WHERE "location" = \'A\''
+        sql = self.multi_plan.sql.replace('FROM uploaded_data', 'FROM uploaded_data' + where)
+        contract = build_contract(self.context, filters=({'field': 'location', 'op': '=', 'value': 'A'},), null_rules=(ZERO,))
+        self.assertTrue(validate_contract(sql, DEMO, contract).passed)
+        sql = sql[::-1].replace(where[::-1], '', 1)[::-1]
+        with self.assertRaises(ContractError) as raised:
+            validate_contract(sql, DEMO, contract)
+        self.assertEqual(raised.exception.category, CONTRACT_FILTER)
+
     def setUp(self):
         super().setUp()
         self.context = build_agent_semantic(self.config, "demo", QUESTION, DIMENSION,

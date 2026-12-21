@@ -5,7 +5,7 @@
 校验复用现有 SQL AST 白名单（validate_proposal_sql），不扩大任何 SQL 能力。
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 
 from sqlglot import exp, parse_one
@@ -108,6 +108,8 @@ class AnalysisContract:
     metric_definitions: tuple[str, ...] = ()
     metric_checks: tuple[str, ...] = ()
     ratio_denominators: tuple[str, ...] = ()
+    # 逐指标不可变定义，不再用全局签名集合替代别名与表达式绑定。
+    metric_bindings: tuple[tuple[str, str, tuple[str, ...], bool], ...] = ()
 
     def describe(self) -> tuple[str, ...]:
         return self.summary
@@ -242,7 +244,9 @@ def build_contract(context: AgentSemanticContext, *, filters=None, null_rules=No
         expected_projections=selection.names if selection is not None else (),
         metric_definitions=selection.describe() if selection is not None else (),
         metric_checks=selection.checks() if selection is not None else (),
-        ratio_denominators=denominators)
+        ratio_denominators=denominators,
+        metric_bindings=tuple((item.name, item.aggregation_sql, item.source_fields, item.is_ratio)
+                              for item in selection.definitions) if selection else ())
 
 
 def _alias_map(tree):
@@ -335,7 +339,10 @@ def _is_zero_guard(node, denominators):
             continue
         if candidate.sql_name().upper() != "SUM" or literal.sql(dialect="duckdb") != "0":
             continue
-        fields = {column.name for column in candidate.find_all(exp.Column)}
+        argument = _unwrap(candidate.this)
+        if not isinstance(argument, exp.Column):
+            continue
+        fields = {argument.name}
         for denominator in denominators:
             if fields == {denominator}:
                 return denominator
@@ -349,19 +356,31 @@ def _filter_terms(tree, alias_map, denominators, expected):
     任一子查询私自增删或改变过滤都直接拒绝，不靠集合去重掩盖差异。
     """
     found = []
-    for holder in list(tree.find_all(exp.Where)) + list(tree.find_all(exp.Having)):
-        condition = _unwrap(holder.this)
-        if _is_zero_guard(condition, denominators) is not None:
-            continue
+    for select in tree.find_all(exp.Select):
+        direct_tables = [table for table in select.find_all(exp.Table)
+                         if table.find_ancestor(exp.Select) is select and table.name.lower() == TABLE_NAME]
+        holder = select.args.get("where")
         parsed = []
-        if not _parse_equality(condition, alias_map, parsed):
-            raise ContractError(CONTRACT_UNSUPPORTED, item="过滤表达式")
-        if tuple(sorted(parsed)) != tuple(sorted(expected)):
+        if holder is not None:
+            # WHERE 引用原始表列，不得被其他子查询的同名投影重定向。
+            if not _parse_equality(_unwrap(holder.this), {}, parsed):
+                raise ContractError(CONTRACT_UNSUPPORTED, item="过滤表达式")
+        if direct_tables:
+            if holder is not None and any(column.table and column.table not in
+                                          {table.alias_or_name for table in direct_tables}
+                                          for column in holder.find_all(exp.Column)):
+                raise ContractError(CONTRACT_FILTER)
+            if tuple(sorted(parsed)) != tuple(sorted(expected)):
+                raise ContractError(CONTRACT_FILTER)
+            found.extend(parsed)
+        elif holder is not None:
             raise ContractError(CONTRACT_FILTER)
-        found.extend(parsed)
+        having = select.args.get("having")
+        if having is not None and _is_zero_guard(_unwrap(having.this), denominators) is None:
+            raise ContractError(CONTRACT_NULL_RULE if denominators else CONTRACT_FILTER)
     if expected and not found:
         raise ContractError(CONTRACT_FILTER)
-    return tuple(found)
+    return tuple(sorted(set(found)))
 
 
 def _guarded_denominators(tree, denominators):
@@ -378,6 +397,160 @@ def _guarded_denominators(tree, denominators):
 def _projection_aliases(tree):
     return tuple(item.alias_or_name for item in tree.expressions
                  if isinstance(item, exp.Alias) and item.alias_or_name)
+
+
+def _metric_lineage(node, select, trail=()):
+    """在局部 SELECT 内解析引用到原始聚合；保留聚合所属作用域以校验保护。"""
+    node = _unwrap(node)
+    if isinstance(node, exp.Alias):
+        return _metric_lineage(node.this, select, trail)
+    if isinstance(node, (exp.AggFunc, exp.Div)):
+        return node, select
+    if not isinstance(node, exp.Column):
+        raise ContractError(CONTRACT_AGGREGATION, item="指标表达式")
+    sources = []
+    source = select.args.get("from_")
+    if source is not None:
+        sources.append(source.this)
+    sources.extend(join.this for join in select.args.get("joins") or ())
+    matches = [source for source in sources if not node.table or source.alias_or_name == node.table]
+    if len(matches) != 1 or not isinstance(matches[0], exp.Subquery):
+        raise ContractError(CONTRACT_AGGREGATION, item="指标来源")
+    sub = matches[0].this
+    if not isinstance(sub, exp.Select) or id(sub) in trail:
+        raise ContractError(CONTRACT_UNSUPPORTED, item="指标作用域")
+    projections = [item for item in sub.expressions if item.alias_or_name == node.name]
+    if len(projections) != 1:
+        raise ContractError(CONTRACT_PROJECTION)
+    return _metric_lineage(projections[0], sub, trail + (id(select),))
+
+
+def _check_metric_bindings(tree, contract):
+    """沿各投影自己的依赖链核对聚合及比率，而不是依赖全局出现过的字段或保护。"""
+    if not contract.metric_bindings:
+        raise ContractError(CONTRACT_UNSUPPORTED, item="缺少逐指标绑定")
+
+    def aggregate(node, scope, method, field):
+        agg, owner = _metric_lineage(node, scope)
+        if not isinstance(agg, exp.AggFunc):
+            raise ContractError(CONTRACT_AGGREGATION)
+        argument = _unwrap(agg.this)
+        if (agg.sql_name().upper() != method or not isinstance(argument, exp.Column)
+                or argument.name != field or agg.args.get("distinct")):
+            raise ContractError(CONTRACT_AGGREGATION)
+        # 聚合必须直接读取真实表，不能将其他计算的别名伪装为来源字段。
+        source = owner.args.get("from_")
+        if (source is None or not isinstance(source.this, exp.Table)
+                or source.this.name.lower() != TABLE_NAME or owner.args.get("joins")):
+            raise ContractError(CONTRACT_AGGREGATION, item="聚合来源")
+        if argument.table and argument.table != source.this.alias_or_name:
+            raise ContractError(CONTRACT_AGGREGATION, item="跨作用域聚合")
+        groups = owner.args.get("group")
+        group_nodes = groups.expressions if groups is not None else []
+        if (any(not isinstance(_unwrap(item), exp.Column) for item in group_nodes)
+                or sorted(_unwrap(item).name for item in group_nodes) != sorted(contract.expected_groups)):
+            raise ContractError(CONTRACT_GROUP_BY)
+        return owner
+
+    for name, method, fields, is_ratio in contract.metric_bindings:
+        projections = [item for item in tree.expressions if item.alias_or_name == name]
+        if len(projections) != 1:
+            raise ContractError(CONTRACT_PROJECTION)
+        expression = _unwrap(projections[0].this)
+        if not is_ratio:
+            aggregate(expression, tree, method, fields[0])
+            continue
+        # 允许通过中间投影重命名，但最终表达式必须仍为已定义分子/分母的除法。
+        if isinstance(expression, exp.Column):
+            expression, scope = _metric_lineage(expression, tree)
+        else:
+            scope = tree
+        if not isinstance(expression, exp.Div):
+            raise ContractError(CONTRACT_AGGREGATION)
+        numerator = aggregate(expression.left, scope, "SUM", fields[0])
+        denominator = aggregate(expression.right, scope, "SUM", fields[1])
+        having = denominator.args.get("having")
+        if (having is None or _is_zero_guard(_unwrap(having.this), (fields[1],)) != fields[1]
+                or numerator is denominator or numerator.args.get("having") is not None):
+            raise ContractError(CONTRACT_NULL_RULE)
+        # NULL 保护必须通过该分母所在的 LEFT JOIN 生效，不能靠其他子查询的 HAVING。
+        holder = denominator.parent
+        join = holder.parent if isinstance(holder, exp.Subquery) else None
+        if not isinstance(join, exp.Join) or join.side != "LEFT":
+            raise ContractError(CONTRACT_NULL_RULE)
+        # 保留同一分组的 NULL-safe 连接；常真或错位的 ON 不构成有效的分母保护。
+        base_holder = numerator.parent
+        if not isinstance(base_holder, exp.Subquery):
+            raise ContractError(CONTRACT_NULL_RULE)
+        def key(node):
+            node = _unwrap(node)
+            if isinstance(node, exp.Column):
+                return ("column", node.table, node.name)
+            if isinstance(node, exp.Is) and isinstance(node.expression, exp.Null):
+                return ("null", key(node.this))
+            if isinstance(node, exp.EQ):
+                return ("eq", tuple(sorted((key(node.left), key(node.right)), key=repr)))
+            if isinstance(node, (exp.And, exp.Or)):
+                kind = "and" if isinstance(node, exp.And) else "or"
+                children = []
+                for part in (key(node.left), key(node.right)):
+                    children.extend(part[1] if part[0] == kind else (part,))
+                return (kind, tuple(sorted(children, key=repr)))
+            raise ContractError(CONTRACT_NULL_RULE, item="比率分组连接")
+
+        expected = []
+        legacy_equalities = []
+        for field in contract.expected_groups:
+            left = exp.column(field, table=base_holder.alias_or_name)
+            right = exp.column(field, table=holder.alias_or_name)
+            legacy_equalities.append(exp.EQ(this=left.copy(), expression=right.copy()))
+            expected.append(exp.or_(exp.EQ(this=left.copy(), expression=right.copy()),
+                                    exp.and_(exp.Is(this=left.copy(), expression=exp.Null()),
+                                             exp.Is(this=right.copy(), expression=exp.Null()))))
+        actual_key = key(join.args.get("on"))
+        if not expected or (actual_key != key(exp.and_(*expected))
+                            and (contract.metric_names or actual_key != key(exp.and_(*legacy_equalities)))):
+            raise ContractError(CONTRACT_NULL_RULE, item="比率分组连接")
+
+
+def _check_single_metric_output(tree, contract):
+    """保留单指标重命名/无别名兼容，但输出必须只有分组及一个真实指标表达式。"""
+    outputs = []
+    groups = []
+    for item in tree.expressions:
+        value = _unwrap(item.this if isinstance(item, exp.Alias) else item)
+        if isinstance(value, exp.Column) and value.name in contract.expected_groups:
+            groups.append(value.name)
+        else:
+            outputs.append(value)
+    if len(outputs) != 1 or sorted(groups) != sorted(contract.expected_groups):
+        raise ContractError(CONTRACT_PROJECTION)
+    names = [item.alias_or_name for item in tree.expressions if item.alias_or_name]
+    if len(names) != len(set(names)):
+        raise ContractError(CONTRACT_PROJECTION)
+    for item in tree.expressions:
+        if item.alias_or_name == contract.metric_name:
+            named = _unwrap(item.this if isinstance(item, exp.Alias) else item)
+            if named is not outputs[0]:
+                raise ContractError(CONTRACT_PROJECTION)
+    value = outputs[0]
+    # 既有等价变异只接受乘以恒等元1，不把任意算术包装误当作聚合本身。
+    while isinstance(value, exp.Mul):
+        left, right = _unwrap(value.left), _unwrap(value.right)
+        if isinstance(right, exp.Literal) and not right.is_string and right.this == "1":
+            value = left
+        elif isinstance(left, exp.Literal) and not left.is_string and left.this == "1":
+            value = right
+        else:
+            raise ContractError(CONTRACT_AGGREGATION)
+    ratio = bool(contract.ratio_denominator)
+    fields = ((contract.expected_aggregations[0][1][0], contract.ratio_denominator) if ratio
+              else contract.expected_aggregations[0][1])
+    metric = "__single_metric_output"
+    candidate = tree.copy()
+    candidate.set("expressions", [exp.alias_(value.copy(), metric)])
+    bound = replace(contract, metric_bindings=((metric, contract.expected_aggregations[0][0], fields, ratio),))
+    _check_metric_bindings(candidate, bound)
 
 
 def validate_contract(sql, frame, contract: AnalysisContract) -> ContractCheck:
@@ -408,6 +581,7 @@ def validate_contract(sql, frame, contract: AnalysisContract) -> ContractCheck:
     if contract.metric_names:
         aliases = _projection_aliases(tree)
         if (len(aliases) != len(contract.expected_projections)
+                or len(tree.expressions) != len(contract.expected_projections) + len(contract.expected_groups)
                 or frozenset(aliases) != frozenset(contract.expected_projections)):
             raise ContractError(CONTRACT_PROJECTION)
 
@@ -421,6 +595,11 @@ def validate_contract(sql, frame, contract: AnalysisContract) -> ContractCheck:
                                actual_fields=tuple(sorted(actual_groups))),
         ))
 
+    if contract.metric_names:
+        group_outputs = [item for item in tree.expressions if not isinstance(item, exp.Alias)]
+        if (any(not isinstance(_unwrap(item), exp.Column) for item in group_outputs)
+                or sorted(_unwrap(item).name for item in group_outputs) != sorted(contract.expected_groups)):
+            raise ContractError(CONTRACT_PROJECTION)
     expected_filters = tuple((term.field, term.op, term.value_text) for term in contract.filters)
     if tuple(sorted(_filter_terms(tree, alias_map, denominators, expected_filters))) \
             != tuple(sorted(expected_filters)):
@@ -439,6 +618,11 @@ def validate_contract(sql, frame, contract: AnalysisContract) -> ContractCheck:
             raise ContractError(CONTRACT_NULL_RULE, item="缺少分母非零保护")
     elif guarded:
         raise ContractError(CONTRACT_NULL_RULE, item="未声明的零值处理")
+
+    if contract.metric_names:
+        _check_metric_bindings(tree, contract)
+    else:
+        _check_single_metric_output(tree, contract)
 
     checks = (
         ("数据表", "通过"), ("指标与聚合口径", "通过"), ("分组字段", "通过"),

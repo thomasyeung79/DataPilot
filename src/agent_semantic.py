@@ -144,7 +144,9 @@ def step_ambiguities(context: AgentSemanticContext, question: str) -> tuple[Ambi
     # 步骤问题由目标、标题和问题拼接而成，含内部换行；检测前归一化为空格。
     normalized = " ".join(str(question).split())
     try:
-        found = detect_ambiguities(context.config, normalized)
+        found = detect_ambiguities(context.config, normalized,
+                                   filter_fields=context.filter_fields,
+                                   metric_names=context.selection.names if context.selection else None)
     except SemanticError as exc:
         # 模型步骤引用了配置中没有的业务词：同样阻断，不让模型继续请求。
         return (Ambiguity("metric", str(exc), (), "metric"),)

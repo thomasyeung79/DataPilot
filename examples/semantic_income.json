@@ -8,6 +8,7 @@
   },
   "metrics": {
     "total_income": {"business_name": "总收入", "field": "income", "aggregation": "SUM", "unit": "元", "meaning": "收入合计"},
+    "total_hours": {"business_name": "总工时", "field": "hours", "aggregation": "SUM", "unit": "小时", "meaning": "工时合计"},
     "avg_income": {"business_name": "平均收入", "field": "income", "aggregation": "AVG", "unit": "元", "meaning": "逐行收入平均值"},
     "weighted_hourly": {"business_name": "加权时薪", "numerator_field": "income", "denominator_field": "hours", "aggregation": "SUM", "unit": "元/小时", "meaning": "收入合计除以工时合计；分母为0的组返回NULL"}
   },
